@@ -120,11 +120,33 @@ impl Port {
     }
 
     pub fn send(&mut self, msg: Message<'_>) -> Result<()> {
-        let frame = self.rx.encode(msg).map_err(|e| format!("request: {e:?}"))?;
+        self.send_batch([msg])
+    }
+
+    /// 一批最多 32 KiB Bulk 数据，或 115200 8N1 下约 680 ms 的串口数据。
+    pub const MAX_BATCH: usize = 16;
+
+    /// 最多 MAX_BATCH 条，整批编码通过后按序写入。传输失败时可能已有部分消息到达设备。
+    pub fn send_batch<'a>(&mut self, messages: impl IntoIterator<Item = Message<'a>>) -> Result<()> {
+        let mut bytes = Vec::new();
+        for (i, msg) in messages.into_iter().enumerate() {
+            if i == Self::MAX_BATCH {
+                return Err("too many messages in batch".into());
+            }
+            self.rx.append(&mut bytes, msg).map_err(|e| format!("request: {e:?}"))?;
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
         match self.io.get_mut() {
-            Link::Serial(file) => file.write_all(&frame)?,
+            Link::Serial(file) => {
+                // 115200 8N1 发送 4 KiB 约需 356 ms，给 Windows 500 ms 写超时留余量。
+                for chunk in bytes.chunks(4096) {
+                    file.write_all(chunk)?;
+                }
+            }
             #[cfg(any(target_os = "linux", feature = "usb"))]
-            Link::Usb(port) => port.send(&frame)?,
+            Link::Usb(port) => port.send(&bytes)?,
         }
         Ok(())
     }
@@ -177,6 +199,39 @@ impl Port {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn serial_batch_checks_all_frames_before_writing() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use super::SERIAL_LIMIT;
+
+    let (mut peer, client) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut port = Port {
+        io: BufReader::new(Link::Serial(File::from(OwnedFd::from(client)))),
+        rx: Codec::Serial(SerialRx::default()),
+        consumed: 0,
+    };
+    let first = Message { id: 1, payload: &[0, 2, 0] };
+    let full = Message { id: 2, payload: &[0x55; SERIAL_LIMIT] };
+    let invalid = Message { id: 3, payload: &[] };
+    assert!(port.send_batch([first, invalid]).is_err());
+    assert!(port.send_batch([first; Port::MAX_BATCH + 1]).is_err());
+
+    let batch = [full, first, full, full, full, full, full, full, full, full];
+    port.send_batch(batch).unwrap();
+    drop(port);
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).unwrap();
+    let mut input = bytes.as_slice();
+    let mut rx = SerialRx::default();
+    for msg in batch {
+        assert_eq!(rx.next(&mut input), Ok(Some(msg)));
+    }
+    assert!(input.is_empty());
 }
 
 #[cfg(unix)]

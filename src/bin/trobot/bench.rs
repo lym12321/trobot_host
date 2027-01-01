@@ -213,30 +213,23 @@ pub fn bandwidth(
 }
 
 fn upload(port: &mut Port, scan: &mut Discovery, board: &Board, sink: &Channel, duration: Duration) -> Result<()> {
-    let mut payload = vec![0; usize::from(sink.size)];
+    let size = usize::from(sink.size);
+    let mut batch = vec![0; Port::MAX_BATCH * size];
     let mut last = port.stats(scan)?;
     let mut sent = 0u64;
     let mut accepted = 0u64;
     let mut invalid = 0u64;
     let start = Instant::now();
-    loop {
-        // 每批最多 16 帧，2 Mbaud 占线约 39 ms，115200 时可在统计查询重试期内排空。
-        let batch_start = sent;
-        for _ in 0..16 {
-            if start.elapsed() >= duration || STOP.load(Ordering::Relaxed) {
-                break;
-            }
+    while start.elapsed() < duration && !STOP.load(Ordering::Relaxed) {
+        for payload in batch.chunks_exact_mut(size) {
             payload[..4].copy_from_slice(&(sent as u32).to_le_bytes());
-            port.send(Message { id: sink.id, payload: &payload })?;
             sent += 1;
         }
-        if sent == batch_start {
-            break;
-        }
+        port.send_batch(batch.chunks_exact(size).map(|payload| Message { id: sink.id, payload }))?;
         let stats = port.stats(scan).map_err(|e| format!("upload unconfirmed after {sent} frames: {e}"))?;
         let count = stats.rx_accepted.wrapping_sub(last.rx_accepted);
         let bytes = stats.rx_bytes.wrapping_sub(last.rx_bytes);
-        if stats.sessions != last.sessions || u64::from(count) > sent - batch_start
+        if stats.sessions != last.sessions || count as usize > Port::MAX_BATCH
             || bytes != count * u32::from(sink.size)
         {
             return Err("device session or RX counters changed unexpectedly".into());

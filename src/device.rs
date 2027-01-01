@@ -72,11 +72,17 @@ impl<'a> Message<'a> {
     }
 
     pub fn encode(self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.append_usb(&mut out)?;
+        Ok(out)
+    }
+
+    fn append_usb(self, out: &mut Vec<u8>) -> Result<(), Error> {
         let header = self.header(USB_LIMIT)?;
-        let mut out = Vec::with_capacity(HEADER + self.payload.len());
+        out.reserve(HEADER + self.payload.len());
         out.extend(header);
         out.extend_from_slice(self.payload);
-        Ok(out)
+        Ok(())
     }
 
     fn parse_header([a, b, c, d]: [u8; HEADER], limit: usize) -> Result<(u16, usize), Error> {
@@ -101,11 +107,17 @@ impl<'a> Message<'a> {
     }
 
     pub fn encode_serial(self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.append_serial(&mut out)?;
+        Ok(out)
+    }
+
+    fn append_serial(self, out: &mut Vec<u8>) -> Result<(), Error> {
         let header = self.header(SERIAL_LIMIT)?;
         let bytes = header.into_iter().chain(self.payload.iter().copied());
         let crc = crc16(bytes.clone()).to_le_bytes();
-        let mut out = Vec::with_capacity(segment_size(self.payload.len()) + 1);
-        let mut code = 0;
+        out.reserve(segment_size(self.payload.len()) + 1);
+        let mut code = out.len();
         out.push(0);
         for byte in bytes.chain(crc) {
             if byte != 0 {
@@ -119,7 +131,7 @@ impl<'a> Message<'a> {
         }
         out[code] = (out.len() - code) as u8;
         out.push(0);
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -146,10 +158,16 @@ pub enum Codec {
 
 impl Codec {
     pub fn encode(&self, msg: Message<'_>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.append(&mut out, msg)?;
+        Ok(out)
+    }
+
+    fn append(&self, out: &mut Vec<u8>, msg: Message<'_>) -> Result<(), Error> {
         match self {
-            Self::Serial(_) => msg.encode_serial(),
+            Self::Serial(_) => msg.append_serial(out),
             #[cfg(any(target_os = "linux", feature = "usb"))]
-            Self::Usb(_) => msg.encode(),
+            Self::Usb(_) => msg.append_usb(out),
         }
     }
 

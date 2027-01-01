@@ -50,7 +50,7 @@ cargo run --release --features usb -- --usb bench
 | `sequence_missing`、`duplicate_or_late` | 测速帧的前 4 B 为小端序号。分别统计相邻样本间的缺号和重复或迟到帧，无法发现尾部静默丢失 |
 | `device_tx_*` | 从启动接收前到停止后两次 STATS 的整板增量，含预热、排空和其他通道。`rejected` 表示发送块放不下，`overwritten` 表示 latest 覆盖 |
 | `queue_drop`、`sdk_skipped` | 共享模式中该连接在 daemon 丢弃的样本和该 SDK 读者丢弃的样本。序号缺口可能已包含这些丢弃 |
-| `sent`、`unaccepted`、`device_rx_invalid` | 下行每批最多 16 帧，随后查 STATS。速率按 MCU 实收有效载荷计算，耗时含查询和末批排空。分别列出主机发送数、发送数与实收数之差、整板无效帧增量 |
+| `sent`、`unaccepted`、`device_rx_invalid` | 下行每批合并写入 16 帧，串口每次写入最多 4 KiB。每批后查 STATS，速率按 MCU 实收有效载荷计算，耗时含查询和末批排空。分别列出主机发送数、发送数与实收数之差、整板无效帧增量 |
 
 2 Mbaud、8N1 理论单向上限为 200000 B/s。压测串口帧为 488 B，连续发送时有效载荷上限约 196721 B/s，批次间的管理往返会降低实测速率。CDC 的波特率设置不能用来推导 USB 带宽。仿真可核对字节、序号和计数，实板连续吞吐需用实际适配器测量。
 
