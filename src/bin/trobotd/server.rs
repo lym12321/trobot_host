@@ -19,6 +19,7 @@ use trobot_protocol::trobot::now_ns;
 const SIZE: u16 = 6;
 const STALE: u16 = 7;
 const LIMIT: u16 = 9;
+const RETRY: Duration = Duration::from_secs(1);
 
 struct Port {
     target: Target,
@@ -32,6 +33,9 @@ struct Port {
 impl Port {
     fn info(&self) -> Option<ipc::DeviceInfo<'_>> {
         let online = self.device.as_ref().filter(|d| d.online);
+        if online.is_none() && self.clients.is_empty() {
+            return None;
+        }
         Some(ipc::DeviceInfo {
             uid: self.uid.as_ref()?,
             name: online.map_or(&self.last_name, |dev| &dev.board.as_ref().unwrap().name),
@@ -167,15 +171,16 @@ impl Port {
     }
 
     fn disconnect(&mut self, error: io::Error) {
-        eprintln!("{}: {error}", self.target);
         let Some(dev) = self.device.take() else { return };
-        if !dev.online || self.uid.is_none() {
+        let Some(uid) = self.uid.filter(|_| dev.online) else {
+            eprintln!("{}: {error}", self.target);
             for client in &mut self.clients {
                 client.discard(None);
             }
             return;
-        }
+        };
         self.last_name = dev.board.unwrap().name;
+        eprintln!("{}: {} offline ({}): {error}", self.target, self.last_name, format_uid(&uid));
         let generation = self.generation;
         self.generation += 1;
         let failed_ns = now_ns().max(dev.last_queued_ns);
@@ -204,6 +209,24 @@ struct Server {
     config: Config,
     ports: Vec<Port>,
     unbound: Vec<Client>,
+    max_generation: u32,
+    scan: Scan,
+}
+
+#[derive(Default)]
+struct Scan {
+    usb: Option<Instant>,
+    serial: Option<Instant>,
+}
+
+impl Scan {
+    fn retry(&mut self, target: &Target) {
+        let next = match target {
+            Target::Serial(_) => &mut self.serial,
+            Target::Bulk(_) | Target::Cdc { .. } => &mut self.usb,
+        };
+        next.get_or_insert_with(|| Instant::now() + RETRY);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -222,23 +245,23 @@ impl Server {
 
     fn resolve(&self, op: ipc::Operation<'_>) -> Result<usize, u16> {
         let mut found = None;
-        let mut missing = OFFLINE;
+        let mut online = false;
+        let mut offline_match = false;
         for (i, port) in self.ports.iter().enumerate() {
             let Some(info) = port.info() else { continue };
-            if info.online {
-                missing = NOT_FOUND;
-            }
+            online |= info.online;
             match op {
                 OpenName(name) if name == info.name => {}
                 OpenUid(uid) if uid == info.uid => {}
                 _ => continue,
             }
-            if found.is_some() {
+            if !info.online {
+                offline_match = true;
+            } else if found.replace(i).is_some() {
                 return Err(ipc::AMBIGUOUS);
             }
-            found = Some(if info.online { Ok(i) } else { Err(OFFLINE) });
         }
-        found.unwrap_or(Err(missing))
+        found.ok_or(if online && !offline_match { NOT_FOUND } else { OFFLINE })
     }
 
     fn request(&mut self, id: &mut ClientId, frame: Frame<'_>) -> Result<(), u16> {
@@ -300,8 +323,12 @@ impl Server {
         }
     }
 
-    fn discover(&mut self) {
-        for target in self.config.targets() {
+    fn discover(&mut self, scan_usb: bool) {
+        let mut missing = self.config.serial.len();
+        for target in self.config.targets(scan_usb) {
+            if matches!(target, Target::Serial(_)) {
+                missing -= 1;
+            }
             if self.ports.iter().any(|p| p.device.is_some() && p.target == target) {
                 continue;
             }
@@ -309,11 +336,25 @@ impl Server {
             match Device::open(&target, baud) {
                 Ok(dev) => self.ports.push(Port {
                     target, clients: Vec::new(), device: Some(dev),
-                    uid: None, last_name: String::new(), generation: 1,
+                    uid: None, last_name: String::new(), generation: 0,
                 }),
-                Err(e) => eprintln!("{target}: {e}"),
+                Err(e) => {
+                    eprintln!("{target}: {e}");
+                    self.scan.retry(&target);
+                }
             }
         }
+        if missing != 0 {
+            self.scan.serial = Some(Instant::now() + RETRY);
+        }
+    }
+
+    fn disconnect(&mut self, i: usize, error: io::Error) {
+        let port = &mut self.ports[i];
+        port.disconnect(error);
+        // 回收无人等待的会话后，仅保留代数上界，避免同一 UID 再次从 1 开始。
+        self.max_generation = self.max_generation.max(port.generation);
+        self.scan.retry(&port.target);
     }
 
     fn service_device(&mut self, i: usize, fd: &PollFd) -> io::Result<()> {
@@ -335,8 +376,7 @@ impl Server {
             port.device.as_mut().unwrap().schedule(&mut port.clients, port.generation)?;
         }
         let port = &self.ports[i];
-        let board = port.info().unwrap();
-        if board.online {
+        if let Some(board) = port.info() && board.online {
             eprintln!("{}: {} online (generation {}) {}",
                       port.target, board.name, port.generation, format_uid(board.uid));
         }
@@ -361,6 +401,8 @@ impl Server {
             port.last_name.clone_from(&board.name);
             port.clients = clients;
             port.generation = generation;
+        } else {
+            self.ports[i].generation = self.max_generation;
         }
         self.ports[i].uid = Some(uid);
         Ok(())
@@ -368,18 +410,35 @@ impl Server {
 
     fn run(&mut self) -> io::Result<()> {
         let (listener, _lock) = linux::listen()?;
+        // 先监听再枚举，覆盖启动时刚好插入的板。
+        let mut monitor = if self.config.bulk {
+            linux::Monitor::new().inspect_err(|e| eprintln!("USB hotplug: {e}, polling once per second")).ok()
+        } else {
+            None
+        };
+        self.scan.usb = self.config.bulk.then(Instant::now);
+        self.scan.serial = (!self.config.serial.is_empty()).then(Instant::now);
         let mut fds = Vec::new();
-        let mut scan = Instant::now();
+        eprintln!("trobotd ready, run 'trobot list' to see boards");
         loop {
             fds.clear();
             fds.push(PollFd::new(&listener, false));
-            let now = Instant::now();
-            if now >= scan {
-                self.discover();
-                scan = now + Duration::from_secs(1);
+            if let Some(source) = &monitor {
+                fds.push(PollFd::new(source, false));
             }
-            let mut timeout = scan.saturating_duration_since(Instant::now());
-            for port in &mut self.ports {
+            let first_device = fds.len();
+            let now = Instant::now();
+            let scan_usb = self.scan.usb.is_some_and(|at| now >= at);
+            if scan_usb || self.scan.serial.is_some_and(|at| now >= at) {
+                if scan_usb {
+                    self.scan.usb = monitor.is_none().then(|| now + RETRY);
+                }
+                self.scan.serial = None;
+                self.discover(scan_usb);
+            }
+            let mut timeout = Duration::MAX;
+            for i in 0..self.ports.len() {
+                let port = &mut self.ports[i];
                 port.remove_closed();
                 let Some(dev) = &mut port.device else { continue };
                 match dev.schedule(&mut port.clients, port.generation) {
@@ -387,13 +446,16 @@ impl Server {
                         timeout = timeout.min(wait);
                         fds.push(dev.poll_fd());
                     }
-                    Err(e) => port.disconnect(e),
+                    Err(e) => self.disconnect(i, e),
                 }
             }
             let first = fds.len();
             let clients = self.ports.iter().flat_map(|p| &p.clients).chain(&self.unbound);
             fds.extend(clients.map(|c| PollFd::new(&c.socket, c.writing())));
-            let ms = timeout.as_nanos().div_ceil(1_000_000) as i32;
+            if let Some(next) = self.scan.usb.into_iter().chain(self.scan.serial).min() {
+                timeout = timeout.min(next.saturating_duration_since(Instant::now()));
+            }
+            let ms = if timeout == Duration::MAX { -1 } else { timeout.as_nanos().div_ceil(1_000_000) as i32 };
             if let Err(e) = linux::wait(&mut fds, ms) {
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -413,16 +475,27 @@ impl Server {
                 self.service_client(ClientId { port: None, idx }, fd);
             }
             self.unbound.retain(|c| !c.dead);
-            let mut devices = fds[1..first].iter();
+            let mut devices = fds[first_device..first].iter();
             for i in 0..self.ports.len() {
                 self.ports[i].remove_closed();
                 if self.ports[i].device.is_some()
                     && let Err(e) = self.service_device(i, devices.next().unwrap())
                 {
-                    self.ports[i].disconnect(e);
+                    self.disconnect(i, e);
                 }
             }
-            self.ports.retain(|p| p.uid.is_some() || p.device.is_some());
+            self.ports.retain(|p| p.device.is_some() || !p.clients.is_empty());
+            if let Some(source) = &mut monitor {
+                match source.changed(&fds[1]) {
+                    Ok(false) => {}
+                    Ok(true) => self.scan.usb = Some(Instant::now()),
+                    Err(e) => {
+                        eprintln!("USB hotplug: {e}, polling once per second");
+                        monitor = None;
+                        self.scan.usb = Some(Instant::now());
+                    }
+                }
+            }
             if fds[0].readable() {
                 let (socket, _) = listener.accept()?;
                 if linux::same_user(&socket) {
@@ -434,12 +507,22 @@ impl Server {
     }
 }
 
-pub fn main() -> io::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--help") {
+fn run() -> io::Result<()> {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--help" | "-h")) {
         println!("{}", mount::USAGE);
-        println!("Default: discover TRobot USB interfaces and read ~/.config/trobot/devices.conf");
-        println!("Serial configuration: /dev/PORT 115200|2000000 [UID]");
         return Ok(());
     }
-    Server { config: Config::load()?, ports: Vec::new(), unbound: Vec::new() }.run()
+    Server {
+        config: Config::load()?, ports: Vec::new(), unbound: Vec::new(), max_generation: 1, scan: Scan::default(),
+    }.run()
+}
+
+pub fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("trobotd: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }

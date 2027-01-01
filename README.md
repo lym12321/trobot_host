@@ -1,6 +1,18 @@
 # TRobot Host
 
-Linux 和 Windows 可直连 TRobot Bridge。Linux 上还可通过 `trobotd` 让 Rust、C、C++ 和 Python 程序共享设备。[主机协议](docs/host.md) · [C、C++ 和 Python 示例](bindings/README.md)
+Linux 和 Windows 可直连 TRobot Bridge。Linux 上还可通过 `trobotd` 让 Rust、C、C++ 和 Python 程序共享设备。[主机协议](docs/host.md) · [C、C++ 和 Python 示例](bindings/README.md) · [ROS 2 示例](#ros-2-模拟底盘)
+
+## Linux 上查看已连接的板
+
+启动 [`trobotd` 用户服务](#安装用户服务) 后，插入运行示例固件的板，在终端查看通道和三帧 `test` 数据。首次使用先[配置 USB 权限](#linux-usb-权限)。
+
+```sh
+trobot list
+trobot channels --schema
+trobot echo test --count 3
+```
+
+只有一块板在线时，`channels`、`stats`、`echo`、`observe`、`send`、`record` 和通道测速都可以省略板名。多板时指定目标，例如 `trobot stats board` 或 `trobot echo board/test`。两块在线板重名时用[完整 UID](#多板并接)。
 
 ## 调试当前固件
 
@@ -149,7 +161,7 @@ sudo ./udev/install.sh
 
 ## 安装用户服务
 
-Linux 上由同一用户运行 `trobotd` 和客户端。服务和前台调试共用一个可执行文件，同一个运行目录只允许一个实例。服务用户需要对[目标 USB 设备](#linux-usb-权限)和串口有读写权限。安装 [systemd 用户单元](systemd/trobotd.service) 时，在主机仓库根目录执行下面的命令。
+Linux 上由同一用户运行 `trobotd` 和客户端。`trobotd` 依赖 `libusb-1.0.so.0` 和 `libudev.so.1`。服务和前台调试共用一个可执行文件，同一个运行目录只允许一个实例。服务用户需要对[目标 USB 设备](#linux-usb-权限)和串口有读写权限。安装 [systemd 用户单元](systemd/trobotd.service) 时，在主机仓库根目录执行下面的命令。
 
 ```sh
 cargo build --release --locked --bins
@@ -165,7 +177,7 @@ systemctl --user enable --now trobotd
 
 ### 自动发现和串口配置
 
-无参数启动时可先启动服务再插板。每秒检查一次 USB 接口，按[支持的 VID/PID](#实板直连)、接口名 `trobot bridge` 和接口类型自动接入多块 Bulk 和 CDC 板。普通串口只打开显式指定的路径。缺少接口名的旧 CDC 固件按串口路径配置。
+无参数启动时，`trobotd` 先检查已连接的板，之后由 udev 热插拔事件触发发现。按[支持的 VID/PID](#实板直连)、接口名 `trobot bridge` 和接口类型自动接入多块 Bulk 和 CDC 板。普通串口只打开显式指定的路径。缺少接口名的旧 CDC 固件按串口路径配置。
 
 可选配置文件为 `$XDG_CONFIG_HOME/trobot/devices.conf`，默认 `~/.config/trobot/devices.conf`。每行依次填写设备绝对路径、波特率和可选的 24 位十六进制 UID。用 `trobot list` 读取实际 UID。建议使用稳定的设备链接。
 
@@ -222,7 +234,28 @@ cargo run -- send chassis/cmd --raw 0000803f00000000000000bf
 
 共享模式的 `send` 临时申请该 RX 通道的写权限，已有写入者时提示 `writer busy`。看到 `submitted request=…` 表示 daemon 已将指令提交给传输层。执行结果需查看板端反馈。用 Ctrl+C 依次停止观察端和 `trobotd`。设备释放后可再次运行直连示例。
 
-### 多板并接
+## ROS 2 模拟底盘
+
+在 ROS 2 Jazzy 上运行两个 Python 节点。控制节点收到四轮速度 `[1, 2, 3, 4]` 后发一条速度指令，模拟板终端会打印 `vx=1 vy=0 rotate=-0.5`。
+
+先按 [Linux 多进程共享](#linux-多进程共享) 启动 PTY 模拟板和 `trobotd`。在上位机仓库根目录打开一个终端，构建 SDK 并启动[适配节点](examples/ros2/bridge.py)。
+
+```sh
+source /opt/ros/jazzy/setup.bash
+cargo build --release --locked --manifest-path bindings/Cargo.toml --target-dir target
+PYTHONPATH="$PWD/bindings:${PYTHONPATH}" LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH}" python3 examples/ros2/bridge.py
+```
+
+看到 `chassis ready` 后，在另一个终端运行[控制节点](examples/ros2/control.py)。
+
+```sh
+source /opt/ros/jazzy/setup.bash
+python3 examples/ros2/control.py
+```
+
+适配节点绑定模拟板的 UID，把 `drive` 的轮速发布到 `/trobot_demo/joint_states`，将 `/trobot_demo/cmd_vel` 的 `Twist` 写入 `cmd`。控制节点只使用 ROS 2。按 Ctrl+C 停止适配节点。模拟板掉线后写权限失效，重连后重新启动适配节点。
+
+## 多板并接
 
 手动传入端口或 `--usb` 时仅使用命令行指定的连接。`--usb` 选择所有匹配的 Bulk 接口，兼容旧固件。`--baud` 只作用于前一个串口，省略时为 115200。下例同时接入指定 CDC、2 Mbaud 的 UART 和多块 Bulk 板。
 
@@ -230,7 +263,7 @@ cargo run -- send chassis/cmd --raw 0000803f00000000000000bf
 cargo run --offline --locked --bin trobotd -- /dev/ttyACM0 /dev/ttyUSB0 --baud 2000000 --usb
 ```
 
-`trobot list` 按板名、UID、在线状态和连接方式列出设备。显式指定路径的连接显示为 `serial`。每块板独立管理订阅和写权限，两块板上的 `cmd` 可以分别由不同进程控制。重名时在另一个终端查列表，用目标板的完整 UID 替换示例值。
+`trobot list` 列出在线设备和仍有客户端等待重连的离线设备。最后一个客户端退出后，离线记录随即释放。显式指定路径的连接显示为 `serial`。每块板独立管理订阅和写权限，两块板上的 `cmd` 可以分别由不同进程控制。仅在线设备参与重名判断。在线板重名时，用目标板的完整 UID 替换示例值。
 
 ```sh
 ./target/debug/trobot list

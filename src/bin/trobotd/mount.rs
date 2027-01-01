@@ -6,7 +6,18 @@ use std::path::{Path, PathBuf};
 use trobot_protocol::device::{Baud, discovery::parse_uid, usb::{self, Address}};
 
 const BRIDGE: &str = "trobot bridge";
-pub const USAGE: &str = "usage: trobotd [--config FILE | (PORT [--baud RATE] | --usb) ...]";
+pub const USAGE: &str = "usage: trobotd [--config FILE]
+       trobotd [--usb] [PORT [--baud RATE] ...]
+
+trobotd                       Watch for TRobot USB Bulk and CDC boards
+trobotd --config FILE         Use FILE instead of ~/.config/trobot/devices.conf
+trobotd --usb                 Use Bulk only, including older unnamed interfaces
+trobotd /dev/ttyUSB0 --baud 2000000
+                              Use the specified port (default 115200)
+
+Explicit ports and --usb bypass the config file. Each config line contains
+an absolute path, 115200 or 2000000, and an optional 24-digit hexadecimal UID.
+Run trobot list in another terminal to see connected boards.";
 
 pub struct Serial {
     path: String,
@@ -15,9 +26,9 @@ pub struct Serial {
 }
 
 pub struct Config {
-    serial: Vec<Serial>,
+    pub serial: Vec<Serial>,
     auto: bool,
-    bulk: bool,
+    pub bulk: bool,
 }
 
 impl Config {
@@ -98,7 +109,7 @@ impl Config {
         self.serial.iter_mut().find(|s| s.path == *path)
     }
 
-    pub fn targets(&self) -> Vec<Target> {
+    pub fn targets(&self, scan_usb: bool) -> Vec<Target> {
         let mut targets = Vec::new();
         let mut claimed = Vec::new();
         for port in &self.serial {
@@ -110,7 +121,7 @@ impl Config {
                 targets.push(Target::Serial(port.path.clone()));
             }
         }
-        if !self.bulk {
+        if !scan_usb {
             return targets;
         }
         let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else { return targets };

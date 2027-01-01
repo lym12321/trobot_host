@@ -12,7 +12,9 @@ Linux 上一个用户会话启动一个 Rust daemon，可同时接入多个 USB 
 | trobot | Rust SDK，连接、句柄生命周期、原始字节和类型化访问 |
 | cli、recorder | 正常客户端。Recorder 进程退出不影响设备和控制程序 |
 
-Linux [自动挂载](../src/bin/trobotd/mount.rs) 每秒从 sysfs 检查 USB 接口，限定 VID/PID 为 `0304:2333` 或旧固件的 `0483:5741`，且接口名为 `trobot bridge`。Bulk 用总线号、设备地址和接口号定位，libusb 再核对设备、接口类型和端点。CDC 只解析已识别的 ACM 控制接口下的 tty，打开前和配置前都核对设备号与接口标识。串口配置和启动参数见[主机用法](../README.md#自动发现和串口配置)。
+Linux [自动挂载](../src/bin/trobotd/mount.rs) 启动时先订阅 udev 的 USB 和 tty 事件，再扫描 sysfs。主循环将同批添加、移除和变更事件合并成一次检查。打开、握手或通信失败后，daemon 等一秒重试。显式串口路径缺失时只重查配置的路径。udev 监听不可用时会记录原因，恢复每秒检查 USB 接口。
+
+自动识别要求 VID/PID 为 `0304:2333` 或旧固件的 `0483:5741`，且接口名为 `trobot bridge`。Bulk 用总线号、设备地址和接口号定位，libusb 再核对设备、接口类型和端点。CDC 只解析已识别的 ACM 控制接口下的 tty，打开前和配置前都核对设备号与接口标识。串口配置和启动参数见[主机用法](../README.md#自动发现和串口配置)。
 
 Linux 和 Windows 共用 [USB 直连](../src/device/usb.rs)。显式指定 `--usb` 后，扫描上述两种 VID/PID 的活动配置，匹配类、子类、协议为 `ff/00/00`、备用设置 0、恰有一对 Bulk IN/OUT 的接口。只独占唯一匹配项。一个 CDC 加 WinUSB 的默认组合对应接口 2、OUT 05、IN 84。
 
@@ -34,7 +36,7 @@ Windows 直连用 Win32 COM 口，读写超时 500 ms。Linux 设 raw 模式和 
 
 Linux 上每个需要访问板子的进程通过 SDK 打开设备。同一进程内复用一个 `Board`，按 UID 绑定，使用通道名、方向和载荷长度查找句柄。Rust 直接使用 SDK，C、C++ 和 Python 通过 `libtrobot.so` 使用同一套 IPC。仅运行在上位机的业务数据由相关组件直接交换，目前 daemon 只路由设备通道。
 
-使用 ROS 2 时，由一个适配节点持有 `Board` 和 `cmd` 的 Writer。定时器用 `LATEST` 和 `sample(wait=False)` 读取 `drive`，收到新轮速才发布 `sensor_msgs/JointState`。控制节点返回 `geometry_msgs/Twist`，适配节点取 `linear.x`、`linear.y` 和 `angular.z`，按三个小端 f32 写入 `cmd`。这个双进程路径已在 ROS 2 Jazzy 和 PTY 模拟板上验证。正式应用需约定单位、坐标系及命令有效期。
+[ROS 2 示例](../README.md#ros-2-模拟底盘) 中，[适配节点](../examples/ros2/bridge.py) 持有 `Board` 和 `cmd` 的 Writer。定时器用 `LATEST` 和 `sample(wait=False)` 读取 `drive`，收到新轮速才发布 `sensor_msgs/JointState`。[控制节点](../examples/ros2/control.py) 返回 `geometry_msgs/Twist`，适配节点取 `linear.x`、`linear.y` 和 `angular.z`，按三个小端 f32 写入 `cmd`。正式应用需约定单位、坐标系及命令有效期。
 
 以底盘、导航和视觉为例，建议按下面的路径接入。表中业务字段由应用约定。
 
@@ -58,7 +60,7 @@ Linux 上每个需要访问板子的进程通过 SDK 打开设备。同一进程
 ## 客户端规则
 
 - 默认路径 `$XDG_RUNTIME_DIR/trobot/trobotd.sock`，父目录 0700，socket 0600。只接受同一用户。一个 socket 绑定一个设备，每个进程可开多个连接。绑定前可以 LIST。进程内 SDK 复用连接并按句柄计数。
-- 连接完成 HELLO 和目录读取后才可见。设备按 12 B UID 绑定，自动发现的板可换 USB 口。显式串口锁定配置或首次连接的 UID。重复 UID 保留当前连接，拒绝后到者。名称只用于初始解析，已识别的在线和离线设备重名时均返回 AMBIGUOUS。CLI 可使用完整的 24 位十六进制 UID。
+- 连接完成 HELLO 和目录读取后才可见。设备按 12 B UID 绑定，自动发现的板可换 USB 口。显式串口锁定配置或首次连接的 UID。重复 UID 保留当前连接，拒绝后到者。名称只用于初始解析，多块在线板重名时返回 AMBIGUOUS。CLI 省略板名时查询列表，按唯一在线板的 UID 打开。
 - 同一 TX 通道每个连接持有一个订阅位。并发订阅用 desired 集合、confirmed 位、单个在途请求合并，首个订阅者等 MCU ACK 才成功。ACK 到达后重新比较 desired。订阅者在等待中退出时，仍需在 ACK 后补退订。最后一个退出才向 MCU 退订。
 - 单个 RX 通道由至多一个 socket 持有 Writer。先到先得，无强占。非持有者的 WRITE 在 daemon 拒绝。断开、CLOSE、板端离线时释放，取消未下发写入。清除旧写入后再接受下一 Writer，已在物理链路上的命令无法撤回。设备重连不自动恢复 Writer。
 - RX 的 OBSERVE 可多开，记录 daemon 已接受的写入，不触发物理订阅，不获得写入权。发送失败另记状态。TX 的 SUBSCRIBE 获取板端实际发布；观察者和普通订阅者不互相影响。
@@ -98,7 +100,9 @@ Linux 上每个需要访问板子的进程通过 SDK 打开设备。同一进程
 
 带时间的 STATS 最多等待请求到达时已经入队的指令，后续写入可继续排队。等待期间设备断开时，失败通知先于 STATS 的 OFFLINE 回复到达。普通 STATS 直接查询计数。
 
-LIST 空请求的 flags 只含 bit 0 的在线状态。请求体为 01 时，flags 的 bit 1–2 另给出传输方式，0 未知、1 Bulk、2 CDC、3 显式串口。旧 daemon 返回 INVALID 时 SDK 用空请求重试。首次发现设备前列表为空。离线后保留 UID、名称和上一次的传输方式。OPEN 选中离线设备时返回 OFFLINE。每条连接只能成功 OPEN 一次，绑定后仍可 LIST 全部设备。CHANNEL 和 CATALOG 读取所选设备的当前会话目录，按名称查询和按 ID 枚举均需指定方向。
+LIST 空请求的 flags 只含 bit 0 的在线状态。请求体为 01 时，flags 的 bit 1–2 另给出传输方式，0 未知、1 Bulk、2 CDC、3 显式串口。旧 daemon 返回 INVALID 时 SDK 用空请求重试。离线板仅在仍有客户端绑定时保留 UID、名称和上一次的传输方式。最后一个客户端退出后释放该会话，显式串口配置中的 UID 绑定独立保留。
+
+OPEN 优先匹配在线板。仅匹配到离线板或当前没有在线板时返回 OFFLINE。有在线板且目标不存在时返回 NOT_FOUND。每条连接只能成功 OPEN 一次，绑定后仍可 LIST 全部设备。CHANNEL 和 CATALOG 读取所选设备的当前会话目录，按名称查询和按 ID 枚举均需指定方向。
 
 SCHEMA 按字段查询。每个连接最多有一个待回复的 SCHEMA 请求，重复发起返回 BUSY。多个连接同时查询同一方向、通道和字段索引时共用一条设备请求。设备离线时，待处理的查询收到 OFFLINE。客户端按索引收齐字段，检查总数、重名与重叠后再使用整张表。
 

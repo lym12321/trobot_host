@@ -1,4 +1,4 @@
-use std::ffi::c_int;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -28,7 +28,13 @@ pub fn listen() -> io::Result<(UnixListener, File)> {
     }
     // 锁随进程退出释放。只有拿到锁的实例才能清理上次退出留下的 socket。
     let lock = File::open(dir)?;
-    lock.try_lock()?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::other("already running, use 'trobot list'"));
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
     if path.symlink_metadata().is_ok_and(|m| m.file_type().is_socket()) {
         fs::remove_file(&path)?;
     }
@@ -83,4 +89,101 @@ pub fn wait(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+type Ptr = *mut c_void;
+
+#[link(name = "libudev.so.1", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn udev_new() -> Ptr;
+    fn udev_unref(ctx: Ptr) -> Ptr;
+    fn udev_monitor_new_from_netlink(ctx: Ptr, name: *const c_char) -> Ptr;
+    fn udev_monitor_unref(monitor: Ptr) -> Ptr;
+    fn udev_monitor_filter_add_match_subsystem_devtype(monitor: Ptr, subsystem: *const c_char,
+                                                       devtype: *const c_char) -> c_int;
+    fn udev_monitor_enable_receiving(monitor: Ptr) -> c_int;
+    fn udev_monitor_get_fd(monitor: Ptr) -> c_int;
+    fn udev_monitor_receive_device(monitor: Ptr) -> Ptr;
+    fn udev_device_get_action(device: Ptr) -> *const c_char;
+    fn udev_device_unref(device: Ptr) -> Ptr;
+}
+
+pub struct Monitor {
+    ctx: Ptr,
+    monitor: Ptr,
+}
+
+impl Monitor {
+    pub fn new() -> io::Result<Self> {
+        if !std::path::Path::new("/run/udev/control").exists() {
+            return Err(io::Error::other("udev is unavailable"));
+        }
+        // udev 在处理完权限规则、创建设备节点后发事件。monitor 借用 ctx。
+        unsafe {
+            let ctx = udev_new();
+            if ctx.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let monitor = udev_monitor_new_from_netlink(ctx, c"udev".as_ptr());
+            let source = Self { ctx, monitor };
+            if monitor.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            for subsystem in [c"usb", c"tty"] {
+                let rc = udev_monitor_filter_add_match_subsystem_devtype(monitor, subsystem.as_ptr(), std::ptr::null());
+                if rc < 0 {
+                    return Err(io::Error::from_raw_os_error(-rc));
+                }
+            }
+            let rc = udev_monitor_enable_receiving(monitor);
+            if rc < 0 {
+                return Err(io::Error::from_raw_os_error(-rc));
+            }
+            Ok(source)
+        }
+    }
+
+    pub fn changed(&mut self, fd: &PollFd) -> io::Result<bool> {
+        if fd.failed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if !fd.readable() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        loop {
+            // 非阻塞读取，同一批 USB 接口和 tty 事件只触发一次发现。
+            unsafe {
+                let device = udev_monitor_receive_device(self.monitor);
+                if device.is_null() {
+                    let e = io::Error::last_os_error();
+                    return match e.kind() {
+                        io::ErrorKind::WouldBlock => Ok(changed),
+                        io::ErrorKind::Interrupted => continue,
+                        _ => Err(e),
+                    };
+                }
+                let action = udev_device_get_action(device);
+                if !action.is_null() {
+                    changed |= matches!(CStr::from_ptr(action).to_bytes(), b"add" | b"remove" | b"change");
+                }
+                udev_device_unref(device);
+            }
+        }
+    }
+}
+
+impl AsRawFd for Monitor {
+    fn as_raw_fd(&self) -> c_int {
+        unsafe { udev_monitor_get_fd(self.monitor) }
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        unsafe {
+            udev_monitor_unref(self.monitor);
+            udev_unref(self.ctx);
+        }
+    }
 }

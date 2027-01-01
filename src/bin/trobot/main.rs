@@ -5,19 +5,41 @@ mod display;
 mod log;
 mod send;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use trobot_protocol::device::Message;
 use trobot_protocol::device::direct::{Port, Result};
 use trobot_protocol::device::discovery::{Direction, Progress, parse_uid};
 
-const USAGE: &str = "trobot COM10                   show board, channels and fields
-trobot COM10 echo test         stream one channel until Ctrl+C
-trobot COM10 send rx_test ctrl=123
+fn usage() -> String {
+    #[cfg(target_os = "linux")]
+    let start = "With trobotd running, try:
+  trobot list
+  trobot channels --schema
+  trobot echo test --count 3
+  trobot send rx_test ctrl=123
 
+With one online board, omit BOARD. With several, use a name or UID:
+  trobot channels board
+  trobot echo board/test
+
+trobot COMMAND                       Share devices through trobotd
+  observe [BOARD/]CHANNEL [--raw] [--count N]
+  record [BOARD] (--all | tx:NAME rx:NAME ...) [--output FILE] [--count N]
+";
+    #[cfg(not(target_os = "linux"))]
+    let start = "Try:
+  trobot COM10
+  trobot COM10 echo test --count 3
+  trobot COM10 send rx_test ctrl=123
+";
+    format!("{start}
+trobot --usb [COMMAND]               Direct USB Bulk
 trobot [--serial] PORT [--baud RATE] [COMMAND]
-trobot --usb [COMMAND]
+trobot replay FILE
+
+Commands:
   list
   channels [BOARD] [--schema]
   echo [BOARD/]CHANNEL [--raw] [--count N]
@@ -26,12 +48,10 @@ trobot --usb [COMMAND]
   bench --upload [--seconds N]          direct, host to board only
   send [BOARD/]CHANNEL (FIELD=VALUE ... | --raw HEX)
   stats [BOARD]
-trobot replay FILE
-Linux trobotd (omit PORT, specify BOARD for channel commands and stats):
-  observe BOARD/CHANNEL [--raw] [--count N]
-  record BOARD (--all | tx:NAME rx:NAME ...) [--output FILE] [--count N]
+
 PORT is a COM port or a device path. Default handshake tries 2000000 then 115200.
-BOARD is a name or a 24-digit hexadecimal UID.";
+BOARD is a name or a 24-digit hexadecimal UID.")
+}
 
 enum Command<'a> {
     List,
@@ -92,7 +112,7 @@ fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>> {
             }
             Ok(Command::Watch { board, name, dir, count, raw })
         }
-        _ => Err(USAGE.into()),
+        _ => Err(usage().into()),
     }
 }
 
@@ -166,7 +186,14 @@ fn direct(path: &str, args: &[&str]) -> Result<()> {
                 }
             }
         }
-        Command::Stats(_) => println!("{:?}", port.stats(&mut scan)?),
+        Command::Stats(_) => {
+            let stats = port.stats(&mut scan)?;
+            if io::stdout().is_terminal() {
+                display::stats(&board.uid, &stats);
+            } else {
+                println!("{stats:?}");
+            }
+        }
         Command::Bench { name, duration, .. } => bench::direct(&mut port, &mut scan, &board, name, duration)?,
         Command::Bandwidth { duration, upload_only } => {
             bench::bandwidth(&mut port, &mut scan, &board, duration, upload_only)?;
@@ -223,12 +250,12 @@ fn run() -> Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         [] | ["--help"] | ["-h"] => {
-            println!("{USAGE}");
+            println!("{}", usage());
             Ok(())
         }
         ["replay", file] => log::replay(file),
         #[cfg(target_os = "linux")]
-        ["record", target, rest @ ..] => daemon::record(target, rest),
+        ["record", rest @ ..] => daemon::record(rest),
         ["--usb", rest @ ..] => direct("--usb", rest),
         ["--serial", path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
         #[cfg(windows)]

@@ -1,6 +1,6 @@
 use super::{Command, Result, display, listen_for_stop, log::Log, parse_count, running, send};
 use std::future::poll_fn;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use trobot_protocol::device::discovery::parse_uid;
@@ -8,19 +8,64 @@ use trobot_protocol::ipc;
 use trobot_protocol::trobot::{self, Board, Channel, Direction, Event, Field, Mode, RawReceiver, RawSample,
                               block_on, block_on_until, now_ns};
 
+fn connection_error(error: trobot::Error) -> Box<dyn std::error::Error> {
+    let trobot::Error::Io(kind) = error else { return error.into() };
+    match ipc::socket_path() {
+        Err(e) => e.into(),
+        Ok(_) if matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            "cannot reach trobotd. Start 'trobotd' or run 'systemctl --user start trobotd'".into()
+        }
+        Ok(path) => format!("cannot reach trobotd at {} ({kind})", path.display()).into(),
+    }
+}
+
+fn devices() -> Result<Vec<trobot::Device>> {
+    block_on(trobot::list()).map_err(connection_error)
+}
+
 fn open(target: Option<&str>) -> Result<Board> {
-    let target = target.ok_or("trobotd requires a board name or UID")?;
-    if let Some(uid) = parse_uid(target) {
-        Ok(block_on(trobot::open_uid(&uid))?)
+    let Some(target) = target else {
+        let mut online = devices()?.into_iter().filter(|d| d.online);
+        let dev = online.next().ok_or("no boards online, check 'trobot list' and the trobotd log")?;
+        if online.next().is_some() {
+            return Err("multiple boards online, specify BOARD or BOARD/CHANNEL using 'trobot list'".into());
+        }
+        return block_on(trobot::open_uid(&dev.uid)).map_err(connection_error);
+    };
+    let result = if let Some(uid) = parse_uid(target) {
+        block_on(trobot::open_uid(&uid))
     } else {
-        Ok(block_on(trobot::open(target))?)
+        block_on(trobot::open(target))
+    };
+    match result {
+        Err(trobot::Error::Status(ipc::NOT_FOUND)) => {
+            Err(format!("board '{target}' not found, see 'trobot list'").into())
+        }
+        Err(trobot::Error::Offline) => {
+            Err(format!("board '{target}' offline, see 'trobot list'").into())
+        }
+        result => result.map_err(connection_error),
+    }
+}
+
+pub fn channel(board: &Board, dir: Direction, name: &str) -> Result<Channel> {
+    match block_on(board.channel(dir, name)) {
+        Err(trobot::Error::Status(ipc::NOT_FOUND)) => {
+            let label = if dir == Direction::Tx { "TX" } else { "RX" };
+            Err(format!("no {label} channel '{name}', see 'trobot channels {}'", display::uid(&board.uid())).into())
+        }
+        result => Ok(result?),
     }
 }
 
 pub fn run(command: Command<'_>) -> Result<()> {
     match command {
         Command::List => {
-            for dev in block_on(trobot::list())? {
+            let devices = devices()?;
+            if devices.is_empty() {
+                eprintln!("trobotd is running, waiting for a board. Check 'journalctl --user -u trobotd' if connected.");
+            }
+            for dev in devices {
                 let status = if dev.online { "online" } else { "offline" };
                 let link = dev.transport.map_or(String::new(), |s| format!("  {s}"));
                 println!("{}  {}  {status}{link}", dev.name, display::uid(&dev.uid));
@@ -37,16 +82,25 @@ pub fn run(command: Command<'_>) -> Result<()> {
                 }
             }
         }
-        Command::Stats(target) => println!("{:?}", block_on(open(target)?.stats())?),
+        Command::Stats(target) => {
+            let board = open(target)?;
+            let stats = block_on(board.stats())?;
+            if io::stdout().is_terminal() {
+                display::stats(&board.uid(), &stats.device);
+                println!("client  queue_drop={}  latest_overwrite={}  write_failed={}",
+                         stats.queue_drop, stats.latest_overwrite, stats.write_failed);
+            } else {
+                println!("{stats:?}");
+            }
+        }
         Command::Bench { board, name, duration } => super::bench::shared(open(board)?, name, duration)?,
-        Command::Bandwidth { .. } => return Err("bench requires a direct connection, or use bench BOARD/CHANNEL".into()),
+        Command::Bandwidth { .. } => {
+            return Err("use 'trobot --usb bench' for a direct link test or 'trobot bench [BOARD/]CHANNEL' with trobotd".into());
+        }
         Command::Send { board, name, args } => {
             let board = open(board)?;
             let state = board.state()?;
-            let ch = match block_on(board.channel(Direction::Rx, name)) {
-                Err(trobot::Error::Status(ipc::NOT_FOUND)) => return Err(format!("no RX channel {name}").into()),
-                result => result?,
-            };
+            let ch = channel(&board, Direction::Rx, name)?;
             let payload = send::encode(&ch, args, || Ok(block_on(board.schema(Direction::Rx, &ch))?))?;
             let mut writer = match block_on(board.raw_sender(name, payload.len())) {
                 Err(trobot::Error::Status(ipc::BUSY)) => return Err(format!("{name}: writer busy").into()),
@@ -72,7 +126,12 @@ pub fn run(command: Command<'_>) -> Result<()> {
     Ok(())
 }
 
-pub fn record(target: &str, args: &[&str]) -> Result<()> {
+pub fn record(args: &[&str]) -> Result<()> {
+    let (target, args) = match args {
+        ["--all" | "--output" | "--count", ..] => (None, args),
+        [board, rest @ ..] if !board.contains(':') => (Some(*board), rest),
+        _ => (None, args),
+    };
     let mut names = Vec::new();
     let mut all = false;
     let mut count = None;
@@ -99,15 +158,17 @@ pub fn record(target: &str, args: &[&str]) -> Result<()> {
     if all != names.is_empty() {
         return Err("select --all or one or more tx:NAME / rx:NAME".into());
     }
-    let board = open(Some(target))?;
+    let board = open(target)?;
     for &(dir, name) in &names {
-        block_on(board.channel(dir, name))?;
+        channel(&board, dir, name)?;
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let uid = display::uid(&board.uid());
+    let target = target.unwrap_or(&uid);
     let default = format!("{target}-{stamp}.trlog");
     let path = path.unwrap_or(&default);
     let log = Log::create(path)?;
-    eprintln!("recording {} to {path}", display::uid(&board.uid()));
+    eprintln!("recording {uid} to {path}");
     stream(board, &names, false, count, Some(log))
 }
 
@@ -152,7 +213,7 @@ fn catalog(
         let entries = if log.is_some() {
             block_on(board.channels(dir))?
         } else if dir == names[0].0 {
-            vec![block_on(board.channel(dir, names[0].1))?]
+            vec![channel(board, dir, names[0].1)?]
         } else {
             continue;
         };
@@ -323,8 +384,16 @@ fn stream(
         match next(&mut board, active, start, deadline)? {
             None => continue,
             Some(Update::Event(event)) => {
-                eprintln!("{event:?}");
-                let Event::State(state) = event else { continue };
+                let Event::State(state) = event else {
+                    eprintln!("{event:?}");
+                    continue;
+                };
+                let uid = display::uid(&board.uid());
+                if state.online {
+                    eprintln!("{uid} online (generation {})", state.generation);
+                } else {
+                    eprintln!("{uid} offline, waiting for the same board to reconnect");
+                }
                 if let Some(log) = &mut log {
                     if !state.online {
                         let old = state.generation.checked_sub(1).ok_or(trobot::Error::Protocol)?;

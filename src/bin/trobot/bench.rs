@@ -254,7 +254,7 @@ pub fn shared(board: trobot_protocol::trobot::Board, name: &str, duration: Durat
 
     listen_for_stop()?;
     let state = board.state()?;
-    let ch = block_on(board.channel(Direction::Tx, name))?;
+    let ch = super::daemon::channel(&board, Direction::Tx, name)?;
     let sequenced = is_stream(&ch) && block_on(trobot::list())?.iter()
         .any(|dev| dev.uid == board.uid() && dev.name == "bench");
     let before = block_on(board.stats())?;

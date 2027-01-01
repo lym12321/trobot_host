@@ -1,7 +1,14 @@
 use std::fmt::Write;
-use trobot_protocol::device::discovery::{Channel, Direction, Field, FieldType};
+use trobot_protocol::device::discovery::{Channel, Direction, Field, FieldType, Stats};
 
 pub use trobot_protocol::device::discovery::format_uid as uid;
+
+pub fn stats(board: &[u8; 12], stats: &Stats) {
+    println!("{}  sessions={}", uid(board), stats.sessions);
+    println!("TX      accepted={}  bytes={}  rejected={}  overwritten={}",
+             stats.tx_accepted, stats.tx_bytes, stats.tx_rejected, stats.tx_overwritten);
+    println!("RX      accepted={}  bytes={}  invalid={}", stats.rx_accepted, stats.rx_bytes, stats.rx_invalid);
+}
 
 pub fn channel(dir: Direction, ch: &Channel) {
     let label = if dir == Direction::Tx { "TX" } else { "RX" };
