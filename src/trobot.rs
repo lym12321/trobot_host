@@ -51,7 +51,7 @@ impl std::fmt::Display for Error {
                 f.write_str("ambiguous board name, use the UID from trobot list")
             }
             Self::Status(status) => write!(f, "trobotd status {status}"),
-            Self::Io(kind) => write!(f, "{kind}"),
+            Self::Io(kind) => write!(f, "cannot connect to trobotd: {kind}"),
             _ => write!(f, "{self:?}"),
         }
     }
@@ -257,6 +257,17 @@ impl Board {
         self.session.lock().unwrap().state()
     }
 
+    /// 本地会话快照。服务断开返回 Disconnected，服务可达但设备离线返回 Offline。
+    pub fn generation(&self) -> Result<u32> {
+        self.session.lock().unwrap().generation()
+    }
+
+    /// 通过当前连接查询这块板的名称和传输方式。
+    pub async fn device(&self) -> Result<Device> {
+        devices(&self.session).await?.into_iter()
+            .find(|dev| dev.uid == self.uid && dev.online).ok_or(Error::Offline)
+    }
+
     pub fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event>> {
         self.session.lock().unwrap().poll_event(cx)
     }
@@ -268,7 +279,7 @@ impl Board {
     pub async fn channel(&self, dir: Direction, name: &str) -> Result<Channel> {
         let reply = Session::call(&self.session, Op::Channel { dir, name }).await?;
         match reply {
-            Reply::Channel { generation, id, size } if self.state()?.generation == generation => {
+            Reply::Channel { generation, id, size } if self.generation()? == generation => {
                 Ok(Channel { id, name: name.into(), size })
             }
             Reply::Channel { .. } => Err(Error::Offline),
@@ -277,7 +288,7 @@ impl Board {
     }
 
     pub async fn channels(&self, dir: Direction) -> Result<Vec<Channel>> {
-        let state = self.state()?;
+        let generation = self.generation()?;
         let mut channels = Vec::new();
         for id in 1..=u16::MAX {
             match Session::call(&self.session, Op::Catalog { dir, id }).await {
@@ -287,7 +298,7 @@ impl Board {
                 _ => return Err(Error::Protocol),
             }
         }
-        if self.state()? != state {
+        if self.generation()? != generation {
             return Err(Error::Offline);
         }
         Ok(channels)
@@ -302,12 +313,12 @@ impl Board {
     pub async fn read_schema(
         &self, dir: Direction, ch: &Channel, mut on_field: impl FnMut(Vec<u8>),
     ) -> Result<Vec<Field>> {
-        let state = self.state()?;
+        let generation = self.generation()?;
         let mut table = Fields::default();
         for index in 0..255 {
             let op = Op::Schema { dir, name: &ch.name, index };
             let reply = Session::call(&self.session, op).await;
-            if self.state()? != state {
+            if self.generation()? != generation {
                 return Err(Error::Offline);
             }
             match reply {
@@ -379,13 +390,12 @@ impl Board {
     /// 单次写入。只在编码时的会话提交，等指令离开设备队列再释放写权限。
     pub async fn send_once(&self, name: &str, data: &[u8], generation: u32) -> Result<u32> {
         let mut writer = self.raw_sender(name, data.len()).await?;
-        let state = State { generation, online: true };
-        if self.state()? != state {
+        if self.generation()? != generation {
             return Err(Error::Offline);
         }
         let request = writer.send(data).await?;
         self.stats_after(u64::MAX).await?;
-        if self.state()? != state {
+        if self.generation()? != generation {
             return Err(Error::Offline);
         }
         writer.close().await?;

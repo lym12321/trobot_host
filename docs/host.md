@@ -139,11 +139,15 @@ while let Some(state) = drive.recv().await? {
 | `sender::<T>(name)`、`send(&value)` | 申请 RX 写权限并写入。`send` 返回入队请求号。离线时 Writer 失效，即使同一设备恢复也要重新申请 |
 | `send_once(name, data, generation)` | 按编码时的会话编号发送一次，等待指令离开设备队列再释放临时 Writer。Python 的 `board.send` 自动传入字段表所属的会话编号 |
 | `state()`、`event()` | `state` 读取当前状态，`event` 按到达顺序取出状态变化和写失败通知。`WriteFailed` 含原会话、请求号和写句柄 |
+| `generation()` | 从本地读取在线会话编号。服务断开返回 `Disconnected`，服务可达但板子离线返回 `Offline` |
+| `device().await` | 通过已有连接查询当前板的 UID、名称和传输方式 |
 | `close().await` | 释放本地引用。最后一位使用者等待 daemon 确认。直接丢弃句柄时尽力排队释放 |
 
 同名同类句柄复用一次申请，每个读者独立消费。读者须选择相同模式，模式冲突返回 BUSY。每条连接用两个后台线程分别收发，读者等待数据时仍能处理其他请求。
 
-首次打开失败直接返回错误。成功打开后，若 `trobotd` 重启，原 `Board` 进入离线状态并按 UID 重连。SDK 以原模式恢复名称、方向和长度匹配的订阅、观察和录制。每个 `Board` 的 `generation` 跨 daemon 重启连续递增，字段表随会话刷新。离线期间查询和写入返回 `Offline`，旧 Writer 失效，SDK 不重放在途指令。
+首次打开失败直接返回错误。成功打开后，若 `trobotd` 断开，查询和写入返回 `Disconnected`。服务恢复后，SDK 在同一条连接上按原 UID 重试 OPEN，等待目标板期间查询和写入返回 `Offline`。
+
+SDK 以原模式恢复名称、方向和长度匹配的订阅、观察和录制。每个 `Board` 的 `generation` 跨 daemon 重启连续递增，字段表随会话刷新。旧 Writer 失效，SDK 不重放在途指令。
 
 每个读者按 256 KiB 除以单条样本的元数据与载荷长度计算队列容量。`Queue` 满时丢新，`Latest` 覆盖未读值。`skipped()` 统计本地丢弃或覆盖，含离线时清空的未读样本。`board.stats().await` 返回设备与 daemon 的统计。每条连接最多有 256 个在途请求和 256 条未读事件。请求满时返回 `Error::Limit`，事件溢出或关闭请求无法排队时断开连接。
 

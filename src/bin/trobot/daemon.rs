@@ -100,14 +100,14 @@ pub fn run(command: Command<'_>) -> Result<()> {
         }
         Command::Send { board, name, args } => {
             let board = open(board)?;
-            let state = board.state()?;
+            let generation = board.generation()?;
             let ch = channel(&board, Direction::Rx, name)?;
             let payload = send::encode(&ch, args, || Ok(block_on(board.schema(Direction::Rx, &ch))?))?;
             let mut writer = match block_on(board.raw_sender(name, payload.len())) {
                 Err(trobot::Error::Status(ipc::BUSY)) => return Err(format!("{name}: writer busy").into()),
                 result => result?,
             };
-            if board.state()? != state {
+            if board.generation()? != generation {
                 return Err(trobot::Error::Offline.into());
             }
             let request = block_on(writer.send(&payload))?;
@@ -115,7 +115,7 @@ pub fn run(command: Command<'_>) -> Result<()> {
             let stats = block_on(board.stats_after(u64::MAX))
                 .map_err(|e| format!("write {request} unconfirmed: {e}"))?;
             block_on(writer.close())?;
-            if stats.write_failed != 0 || board.state()? != state {
+            if stats.write_failed != 0 || board.generation()? != generation {
                 return Err(format!("write {request} failed or session changed").into());
             }
             println!("{name}  {} B  submitted request={request}", payload.len());
@@ -200,12 +200,10 @@ fn bind_rx(board: &Board, ch: &Channel, log: &mut Log) -> Result<RawReceiver> {
 fn catalog(
     board: &Board, names: &[(Direction, &str)], raw: bool, log: &mut Option<Log>, tracks: &mut Vec<Track>,
 ) -> Result<u32> {
-    let state = board.state()?;
-    let generation = state.generation;
+    let generation = board.generation()?;
     let mut current = 0;
     if let Some(log) = log {
-        let dev = block_on(trobot::list())?.into_iter().find(|d| d.uid == board.uid() && d.online)
-            .ok_or(trobot::Error::Offline)?;
+        let dev = block_on(board.device())?;
         let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let uid = display::uid(&board.uid());
         log.entry(format_args!("session {generation} {uid} {} {} {wall}", dev.name, now_ns()), &[])?;
@@ -265,7 +263,7 @@ fn catalog(
             current += 1;
         }
     }
-    if board.state()? != state {
+    if board.generation()? != generation {
         return Err(trobot::Error::Offline.into());
     }
     if !names.is_empty() && current != names.len() {
@@ -316,7 +314,7 @@ fn counters(board: &Board, log: &mut Log, tracks: &[Track], through: u64) -> Res
                 stats.latest_overwrite, stats.write_failed,
             ), &[])?;
         }
-        Err(trobot::Error::Offline) => return Ok(false),
+        Err(trobot::Error::Offline | trobot::Error::Disconnected) => return Ok(false),
         Err(e) => return Err(e.into()),
     }
     Ok(true)
@@ -368,7 +366,7 @@ fn stream(
             reload = false;
             generation = match catalog(&board, names, raw, &mut log, &mut tracks) {
                 Ok(id) => Some(id),
-                Err(e) if e.downcast_ref() == Some(&trobot::Error::Offline) => None,
+                Err(e) if matches!(e.downcast_ref(), Some(trobot::Error::Offline | trobot::Error::Disconnected)) => None,
                 Err(e) => return Err(e),
             };
             stats_at = Instant::now();
@@ -391,6 +389,8 @@ fn stream(
                 let uid = display::uid(&board.uid());
                 if state.online {
                     eprintln!("{uid} online");
+                } else if board.generation() == Err(trobot::Error::Disconnected) {
+                    eprintln!("trobotd disconnected, waiting to reconnect to {uid}");
                 } else {
                     eprintln!("{uid} offline, waiting for the same board to reconnect");
                 }

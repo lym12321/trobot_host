@@ -23,7 +23,8 @@ def main():
                         if cmd is not None:
                             cmd.close()
                             cmd = None
-                        node.get_logger().warning("chassis offline, waiting for feedback")
+                        reason = "trobotd disconnected" if board.status == "disconnected" else "chassis offline"
+                        node.get_logger().warning(f"{reason}, waiting for feedback")
                     elif event.kind == trobot.WRITE_FAILED:
                         node.get_logger().error(f"cmd request {event.request} failed")
 
@@ -35,7 +36,7 @@ def main():
                         cmd = board.sender("cmd")
                         node.get_logger().info("chassis ready")
                 except trobot.Error as error:
-                    if error.code not in (trobot.OFFLINE, trobot.STALE):
+                    if error.code not in (trobot.DISCONNECTED, trobot.OFFLINE, trobot.STALE):
                         raise
                     return
                 msg = JointState()
@@ -51,7 +52,7 @@ def main():
                 try:
                     cmd.send(vx=msg.linear.x, vy=msg.linear.y, rotate=msg.angular.z)
                 except trobot.Error as error:
-                    if error.code != trobot.OFFLINE:
+                    if error.code not in (trobot.DISCONNECTED, trobot.OFFLINE):
                         raise
 
             node.create_timer(0.01, publish_drive)

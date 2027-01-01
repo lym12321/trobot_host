@@ -12,6 +12,7 @@ use std::time::Duration;
 
 const DATA_BUDGET: usize = 256 * 1024;
 const CONTROL_LIMIT: usize = 256;
+const RETRY: Duration = Duration::from_millis(200);
 
 type Packet = Sample<Arc<[u8]>>;
 pub(super) type Shared = Arc<Mutex<Session>>;
@@ -133,6 +134,7 @@ pub(super) struct Session {
     socket: Option<Arc<UnixStream>>,
     tx: Option<mpsc::SyncSender<Vec<u8>>>,
     error: Option<Error>,
+    disconnected: bool,
     uid: Option<[u8; 12]>,
     generation_offset: u32,
     state: State,
@@ -171,14 +173,18 @@ impl Session {
             let mut retry = false;
             loop {
                 if retry {
-                    thread::sleep(Duration::from_millis(200));
+                    thread::sleep(RETRY);
                     if weak.strong_count() == 0 {
                         return;
                     }
                 }
                 let socket = match UnixStream::connect(&path) {
                     Ok(socket) => Arc::new(socket),
-                    Err(_) if retry => continue,
+                    Err(_) if retry => {
+                        let Some(shared) = weak.upgrade() else { return };
+                        shared.lock().unwrap().disconnected = true;
+                        continue;
+                    }
                     Err(e) => return Self::stop(&weak, Error::Io(e.kind())),
                 };
                 let Some(shared) = weak.upgrade() else { return };
@@ -232,6 +238,16 @@ impl Session {
             if let Err(error) = result {
                 break error;
             }
+            if matches!(frame.op, Op::OpenError(_)) {
+                let Some(uid) = shared.lock().unwrap().uid else { continue };
+                // OPEN 失败后连接仍未绑定。复用它等待原板，期间没有其他在途请求。
+                drop(shared);
+                thread::sleep(RETRY);
+                let Some(shared) = weak.upgrade() else { return Error::Disconnected };
+                if let Err(e) = shared.lock().unwrap().issue(Op::OpenUid(&uid), Weak::new()) {
+                    break e;
+                }
+            }
         };
         if error == Error::Protocol {
             let _ = socket.shutdown(Shutdown::Both);
@@ -249,16 +265,17 @@ impl Session {
         if let Some(socket) = self.socket.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
+        self.disconnected = error == Error::Disconnected;
         if self.state.online {
             let generation = self.state.generation.wrapping_sub(self.generation_offset).wrapping_add(1);
             self.notify(Op::State { generation, online: false }, wake)?;
         }
         for (_, pending) in self.pending.drain() {
-            pending.finish(Err(Error::Offline), wake);
+            pending.finish(Err(error), wake);
         }
         self.bindings.retain(|_, binding| {
             if binding.bound.is_none() && binding.size == 0 {
-                binding.finish(Err(Error::Offline), wake);
+                binding.finish(Err(error), wake);
             } else if matches!(binding.bound, Some(Ok(_))) {
                 // 保留已确认的读通道及其长度，旧 daemon 的句柄只能用于旧连接。
                 binding.bound = None;
@@ -301,6 +318,17 @@ impl Session {
         self.error.map_or(Ok(self.state), Err)
     }
 
+    pub fn generation(&self) -> Result<u32> {
+        let state = self.state()?;
+        if self.disconnected {
+            return Err(Error::Disconnected);
+        }
+        if !state.online {
+            return Err(Error::Offline);
+        }
+        Ok(state.generation)
+    }
+
     pub fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event>> {
         if let Some(event) = self.events.pop_front() {
             return Poll::Ready(Ok(event));
@@ -316,9 +344,10 @@ impl Session {
     }
 
     fn issue(&mut self, op: Op<'_>, answer: Weak<Mutex<Answer>>) -> Result<u32> {
-        self.state()?;
-        if self.uid.is_some() && !self.state.online && !matches!(op, Op::OpenUid(_) | Op::Close(_)) {
-            return Err(Error::Offline);
+        if self.uid.is_some() && !matches!(op, Op::OpenUid(_) | Op::Close(_)) {
+            self.generation()?;
+        } else {
+            self.state()?;
         }
         loop {
             self.next_request = self.next_request.wrapping_add(1).max(1);
@@ -342,7 +371,6 @@ impl Session {
         let opcode = bytes[5] | 0x80;
         self.tx.as_ref().unwrap().try_send(bytes).map_err(|e| match e {
             mpsc::TrySendError::Full(_) => Error::Limit,
-            mpsc::TrySendError::Disconnected(_) if self.uid.is_some() => Error::Offline,
             mpsc::TrySendError::Disconnected(_) => Error::Disconnected,
         })?;
         Ok(Pending { opcode, answer })
@@ -405,6 +433,7 @@ impl Session {
                     return Err(Error::Protocol);
                 }
                 self.pending.remove(&request);
+                self.disconnected = false;
                 // 新 daemon 可以从 1 重新计数。保持 SDK 会话号连续，避免复用旧字段表。
                 self.generation_offset = self.state.generation.wrapping_sub(generation);
                 for (&request, binding) in &self.bindings {
@@ -421,7 +450,10 @@ impl Session {
                 self.state = State { generation, online: true };
                 Ok(Reply::Opened(*uid))
             }
-            Op::OpenError(ipc::OFFLINE | ipc::NOT_FOUND) if self.uid.is_some() => return Err(Error::Offline),
+            Op::OpenError(ipc::OFFLINE | ipc::NOT_FOUND) if self.uid.is_some() => {
+                self.disconnected = false;
+                Err(Error::Offline)
+            }
             Op::OpenError(s) if self.uid.is_some() => return Err(status(s)),
             Op::ChannelInfo { generation, id, size } => Ok(Reply::Channel {
                 generation: generation.wrapping_add(self.generation_offset), id, size,
@@ -554,9 +586,7 @@ impl Handle {
     ) -> Result<Self> {
         let (handle, generation) = {
             let mut s = session.lock().unwrap();
-            if !s.state()?.online {
-                return Err(Error::Offline);
-            }
+            let generation = s.generation()?;
             let existing = s.bindings.iter().find(|(_, b)| {
                 b.role == role && b.name == name && !matches!(b.bound, Some(Err(_)))
             });
@@ -575,11 +605,11 @@ impl Handle {
             s.next_user += 1;
             let user = s.next_user;
             s.bindings.get_mut(&key).unwrap().users.insert(user, User::default());
-            (Self { session: session.clone(), key, user }, s.state.generation)
+            (Self { session: session.clone(), key, user }, generation)
         };
         let actual = poll_fn(|cx| {
             let mut s = session.lock().unwrap();
-            if role == Role::Writer && s.state()?.generation != generation {
+            if role == Role::Writer && s.generation()? != generation {
                 return Poll::Ready(Err(Error::Offline));
             }
             let binding = s.bindings.get_mut(&handle.key).unwrap();
@@ -635,8 +665,8 @@ impl Handle {
         let answer = Arc::default();
         {
             let mut s = self.session.lock().unwrap();
+            let generation = s.generation()?.wrapping_sub(s.generation_offset);
             let handle = s.bindings[&self.key].bound.ok_or(Error::Offline)??;
-            let generation = s.state.generation.wrapping_sub(s.generation_offset);
             s.issue(Op::Write { generation, handle, data }, Arc::downgrade(&answer))?;
         }
         match wait(answer).await? {
@@ -757,6 +787,29 @@ mod tests {
             let op = Op::Data { generation: 2, handle: 7, host_mono_ns: 4, data: &[3, 4] };
             assert_eq!(shared.lock().unwrap().notify(op, &mut Vec::new()), Err(Error::Protocol));
         }
+    }
+
+    #[test]
+    fn daemon_unreachable_and_board_offline_have_distinct_errors() {
+        let (shared, _rx) = connected();
+        shared.lock().unwrap().uid = Some([42; 12]);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut stats = Box::pin(Session::call(&shared, Op::Stats));
+        assert!(stats.as_mut().poll(&mut cx).is_pending());
+
+        let next = shared.lock().unwrap().reconnect(Error::Disconnected, &mut Vec::new()).unwrap();
+        assert!(matches!(stats.as_mut().poll(&mut cx), Poll::Ready(Err(Error::Disconnected))));
+        assert_eq!(shared.lock().unwrap().generation(), Err(Error::Disconnected));
+        let mut query = Box::pin(Session::call(&shared, Op::Stats));
+        assert!(matches!(query.as_mut().poll(&mut cx), Poll::Ready(Err(Error::Disconnected))));
+
+        let bytes = next.try_recv().unwrap();
+        let open = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap();
+        deliver(&shared, open.request, Op::OpenError(ipc::NOT_FOUND));
+        let mut s = shared.lock().unwrap();
+        assert_eq!(s.generation(), Err(Error::Offline));
+        assert_eq!(s.issue(Op::Stats, Weak::new()), Err(Error::Offline));
+        assert!(s.pending.is_empty());
     }
 
     #[test]

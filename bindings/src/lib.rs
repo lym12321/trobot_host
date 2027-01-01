@@ -2,8 +2,11 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 use trobot_protocol::device::discovery::{format_uid, parse_uid};
-use trobot_protocol::trobot::{self, Board, Direction, Error, Event, Mode, RawReceiver, RawSender, block_on};
+use trobot_protocol::trobot::{
+    self, Board, Direction, Error, Event, Mode, RawReceiver, RawSender, block_on, block_on_until,
+};
 
 const INVALID: c_int = 1;
 const SIZE: c_int = 6;
@@ -22,6 +25,7 @@ fn status(error: Error) -> c_int {
         Error::Offline => 5,
         Error::Size { .. } => SIZE,
         Error::Limit => 9,
+        Error::Io(std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => DISCONNECTED,
         Error::Io(_) => IO,
         Error::Invalidated => INVALIDATED,
         Error::Disconnected => DISCONNECTED,
@@ -45,7 +49,7 @@ extern "C" fn trobot_error_string(code: c_int) -> *const c_char {
         IO => c"I/O error connecting to trobotd or transferring data",
         AGAIN => c"no data available",
         INVALIDATED => c"channel invalidated",
-        DISCONNECTED => c"trobotd disconnected",
+        DISCONNECTED => c"cannot reach trobotd",
         PROTOCOL => c"invalid name or protocol error",
         INTERNAL => c"internal SDK error",
         _ => c"unknown trobotd status",
@@ -131,11 +135,8 @@ unsafe extern "C" fn trobot_generation(board: Option<&Board>, out: *mut u32) -> 
         if out.is_null() {
             return Err(INVALID);
         }
-        let state = board.ok_or(INVALID)?.state().map_err(status)?;
-        if !state.online {
-            return Err(5);
-        }
-        unsafe { out.write(state.generation) };
+        let generation = board.ok_or(INVALID)?.generation().map_err(status)?;
+        unsafe { out.write(generation) };
         Ok(())
     })
 }
@@ -148,10 +149,10 @@ unsafe extern "C" fn trobot_channels(
     call(|| {
         let board = board.ok_or(INVALID)?;
         let visit = visit.ok_or(INVALID)?;
-        let state = board.state().map_err(status)?;
+        let generation = board.generation().map_err(status)?;
         let tx = block_on(board.channels(Direction::Tx)).map_err(status)?;
         let rx = block_on(board.channels(Direction::Rx)).map_err(status)?;
-        if board.state().map_err(status)? != state {
+        if board.generation().map_err(status)? != generation {
             return Err(5);
         }
         for (dir, channels) in [(Direction::Tx, tx), (Direction::Rx, rx)] {
@@ -178,10 +179,10 @@ unsafe extern "C" fn trobot_schema(
         }
         let dir = direction(dir)?;
         let name = unsafe { text(name)? };
-        let state = board.state().map_err(status)?;
+        let session = board.generation().map_err(status)?;
         let ch = block_on(board.channel(dir, name)).map_err(status)?;
         let fields = block_on(board.schema(dir, &ch)).map_err(status)?;
-        if board.state().map_err(status)? != state {
+        if board.generation().map_err(status)? != session {
             return Err(5);
         }
         for field in fields {
@@ -190,7 +191,7 @@ unsafe extern "C" fn trobot_schema(
         }
         unsafe {
             size.write(ch.size);
-            generation.write(state.generation);
+            generation.write(session);
         }
         Ok(())
     })
@@ -290,6 +291,26 @@ unsafe extern "C" fn trobot_sample(
     receiver: Option<&mut Channel<RawReceiver>>, data: *mut u8, size: usize, info: *mut SampleInfo,
     wait: c_int,
 ) -> c_int {
+    let timeout = match wait {
+        0 => Some(0),
+        1 => None,
+        _ => return INVALID,
+    };
+    unsafe { sample(receiver, data, size, info, timeout) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_sample_for(
+    receiver: Option<&mut Channel<RawReceiver>>, data: *mut u8, size: usize, info: *mut SampleInfo,
+    timeout_ms: u32,
+) -> c_int {
+    unsafe { sample(receiver, data, size, info, Some(timeout_ms)) }
+}
+
+unsafe fn sample(
+    receiver: Option<&mut Channel<RawReceiver>>, data: *mut u8, size: usize, info: *mut SampleInfo,
+    timeout_ms: Option<u32>,
+) -> c_int {
     call(|| {
         let receiver = receiver.ok_or(INVALID)?;
         if size != receiver.size {
@@ -299,13 +320,16 @@ unsafe extern "C" fn trobot_sample(
             return Err(INVALID);
         }
         let raw = &mut receiver.raw;
-        let result = match wait {
-            1 => block_on(raw.sample()),
-            0 => match raw.poll_sample(&mut Context::from_waker(Waker::noop())) {
+        let result = match timeout_ms {
+            None => block_on(raw.sample()),
+            Some(0) => match raw.poll_sample(&mut Context::from_waker(Waker::noop())) {
                 Poll::Pending => return Err(AGAIN),
                 Poll::Ready(result) => result,
             },
-            _ => return Err(INVALID),
+            Some(ms) => {
+                let deadline = Instant::now() + Duration::from_millis(ms.into());
+                block_on_until(raw.sample(), deadline).ok_or(AGAIN)?
+            }
         };
         let sample = result.map_err(status)?.ok_or(INVALIDATED)?;
         if sample.data.len() != size {

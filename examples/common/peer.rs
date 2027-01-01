@@ -1,6 +1,8 @@
 use std::future::poll_fn;
 use std::task::Poll::{Pending, Ready};
-use trobot_protocol::trobot::{self, Board, Error, Event, Mode, Receiver, Result};
+use trobot_protocol::trobot::{self, Board, Error, Event, Mode, Receiver};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 trobot::wire! {
     struct Drive {
@@ -16,11 +18,21 @@ async fn next(
 ) -> Result<()> {
     poll_fn(|cx| {
         if let Ready(event) = board.poll_event(cx) {
-            let Event::State(state) = event? else { return Ready(Err(Error::Offline)) };
-            if observer.is_none() {
-                return Ready(Err(Error::Offline));
+            match event? {
+                Event::WriteFailed { request, .. } => {
+                    return Ready(Err(format!("cmd request {request} failed").into()));
+                }
+                Event::State(_) if observer.is_none() => {
+                    board.generation()?;
+                    return Ready(Err("device session changed".into()));
+                }
+                Event::State(state) if state.online => println!("chassis online"),
+                Event::State(_) => {
+                    if let Err(reason) = board.generation() {
+                        eprintln!("{reason}, waiting for feedback");
+                    }
+                }
             }
-            println!("generation={} online={}", state.generation, state.online);
         } else if let Some(cmd) = &mut observer && let Ready(sample) = cmd.poll_sample(cx) {
             let cmd = sample?.ok_or(Error::Invalidated)?;
             println!("cmd {} {:?}", cmd.host_mono_ns, cmd.data);
@@ -52,7 +64,8 @@ async fn peer(watch: bool) -> Result<()> {
         next(&mut board, &mut drive, None).await?;
     }
     cmd.close().await?;
-    drive.close().await
+    drive.close().await?;
+    Ok(())
 }
 
 pub fn main() -> std::result::Result<(), String> {

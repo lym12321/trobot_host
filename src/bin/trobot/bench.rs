@@ -253,10 +253,9 @@ pub fn shared(board: trobot_protocol::trobot::Board, name: &str, duration: Durat
     use trobot_protocol::trobot::{self, Direction, Mode, block_on, block_on_until};
 
     listen_for_stop()?;
-    let state = board.state()?;
+    let generation = board.generation()?;
     let ch = super::daemon::channel(&board, Direction::Tx, name)?;
-    let sequenced = is_stream(&ch) && block_on(trobot::list())?.iter()
-        .any(|dev| dev.uid == board.uid() && dev.name == "bench");
+    let sequenced = is_stream(&ch) && block_on(board.device())?.name == "bench";
     let before = block_on(board.stats())?;
     let mut rx = block_on(board.raw_receiver(Direction::Tx, name, usize::from(ch.size), Mode::Queue))?;
     let mut window = Window::new(duration, sequenced);
@@ -264,11 +263,11 @@ pub fn shared(board: trobot_protocol::trobot::Board, name: &str, duration: Durat
         let deadline = window.deadline.min(Instant::now() + Duration::from_millis(200));
         if let Some(result) = block_on_until(rx.sample(), deadline) {
             let sample = result?.ok_or("channel invalidated during benchmark")?;
-            if sample.generation != state.generation {
+            if sample.generation != generation {
                 return Err("device session changed during benchmark".into());
             }
             window.receive(&sample.data);
-        } else if board.state()? != state {
+        } else if board.generation()? != generation {
             return Err(trobot::Error::Offline.into());
         }
     }
@@ -276,7 +275,7 @@ pub fn shared(board: trobot_protocol::trobot::Board, name: &str, duration: Durat
     let skipped = rx.skipped();
     block_on(rx.close())?;
     let after = block_on(board.stats())?;
-    if board.state()? != state {
+    if board.generation()? != generation {
         return Err(trobot::Error::Offline.into());
     }
     window.report(&ch, elapsed, &before.device, &after.device)?;

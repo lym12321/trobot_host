@@ -17,11 +17,37 @@ with trobot.Board() as board:
 
 `Board()` 自动打开唯一在线的板。用 `trobot.devices()` 查看名称、UID、在线状态和连接方式。多板时用 `trobot.Board("chassis")` 指定名称，同名时用 `trobot.Board(uid="0034002E3438511535313039")` 指定 UID。打开后用 `board.channels()` 列出通道、方向和字节数，用 `board.stats()` 查看统计。
 
-`board.recv(name)` 临时订阅并等待一帧。`board.send(name, **fields)` 申请写权限，等待指令离开设备队列再释放，适合发完即退出的脚本。需要确认执行结果时查看板端反馈。
+`board.recv(name)` 临时订阅并等待一帧。`board.recv(name, timeout=0.1)` 的超时只计算订阅成功后等待样本的时间。`board.send(name, **fields)` 申请写权限，等待指令离开设备队列再释放，适合发完即退出的脚本。需要确认执行结果时查看板端反馈。
+
+### 等待反馈和排查断线
+
+用[模拟底盘](../README.md#查看模拟板的通道)读取轮速时，可以用 `timeout` 指定等待样本的秒数。下例等待 100 毫秒，超时后查看当前连接状态。
+
+```python
+import trobot
+
+with trobot.Board() as board:
+    drive = board.receiver("drive", mode=trobot.LATEST)
+    frame = drive.recv(timeout=0.1)
+    if frame is None:
+        print(board.status)
+    else:
+        print(frame.speed)
+```
+
+`board.status` 读取本地连接状态。在线时也可能暂时没有新样本。
+
+| 状态 | 含义 | 查询或申请通道时的错误 |
+| --- | --- | --- |
+| `online` | 已连接目标板 | |
+| `offline` | `trobotd` 可达，目标板离线 | `trobot.OFFLINE`（5） |
+| `disconnected` | 无法连接 `trobotd` | `trobot.DISCONNECTED`（-3） |
+
+首次打开时服务未启动，`Board()` 会直接抛出 `trobot.Error`，可用 `systemctl --user status trobotd` 查看服务状态。服务中断时，已打开的 `Board` 会自动重连。
 
 ### 持续收发
 
-用[模拟底盘](../README.md#查看模拟板的通道)运行下例。`receiver("drive")` 从板端目录取得长度，按字段表解码轮速。`sender` 持有写权限，`observe` 观察已入队的指令。`Board` 退出时自动关闭这些按字段绑定的通道。
+持续读取模拟底盘时，复用同一个读者。`receiver("drive")` 从板端目录取得长度，按字段表解码轮速。`sender` 持有写权限，`observe` 观察已入队的指令。`Board` 退出时自动关闭这些按字段绑定的通道。
 
 ```python
 import trobot
@@ -40,7 +66,7 @@ with trobot.Board("chassis") as board:
 
 `board.receiver("drive")` 等同于 `board.receiver(trobot.TX, "drive")` 或 `board.subscribe("drive")`。默认按队列读取。只取最新一帧可用 `board.receiver("drive", mode=trobot.LATEST)` 或 `board.subscribe("drive", latest=True)`。观察指令也可以写成 `board.receiver(trobot.RX, "cmd")`。
 
-`drive.recv()` 返回业务数据，数组字段为元组。`drive.sample()` 额外提供 `generation`、`host_mono_ns` 和 `skipped`，业务数据在 `sample.data` 中。两者都支持 `wait=False`，暂无样本时返回 `None`。[ROS 2 示例](../examples/ros2/bridge.py)
+`drive.recv()` 返回业务数据，数组字段为元组。`drive.sample()` 额外提供 `generation`、`host_mono_ns` 和 `skipped`，业务数据在 `sample.data` 中。两者默认等待新样本，支持 `timeout`。用 `wait=False` 或 `timeout=0` 立即检查，暂无样本时返回 `None`。[ROS 2 示例](../examples/ros2/bridge.py)
 
 SDK 按会话缓存板端字段表。重连后，读者用新表解析首帧及后续样本。按名称发送时需给出全部字段，顺序任意。数组按长度传入序列，整数须在类型范围内，浮点数须为有限值。
 
@@ -114,6 +140,8 @@ struct trobot::wire<cmd_t> : trobot::fields<cmd_t, &cmd_t::vx, &cmd_t::vy, &cmd_
 ```
 
 板端载荷含填充或需要自定义转换时，可直接特化 [`trobot::wire<T>`](trobot.hpp)，提供常量 `size` 和所需的静态函数 `T decode(std::span<const uint8_t, size>)`、`void encode(const T &, std::span<uint8_t, size>)`。编码时写满整个缓冲区。
+
+用 `drive.try_sample_for(std::chrono::milliseconds{100})` 等待新样本，超时返回 `std::nullopt`。`board.status()` 返回 `trobot::connection` 的 `online`、`offline` 或 `disconnected`。
 
 ## 原始字节和句柄
 

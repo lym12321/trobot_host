@@ -1,11 +1,12 @@
 """Linux trobotd 客户端。按板端字段名收发，也可指定小端 Struct 或字节数。"""
 import ctypes as c
 from contextlib import ExitStack
-from math import isfinite
+from math import ceil, isfinite
 from os import getpid
 from pathlib import Path
 from struct import Struct, error as StructError
 from threading import RLock
+from time import monotonic
 from types import SimpleNamespace
 from typing import NamedTuple, Union
 from weakref import WeakSet, finalize
@@ -14,6 +15,7 @@ TX, RX = 0, 1
 QUEUE, LATEST = 0, 1
 WENT_OFFLINE, ONLINE, WRITE_FAILED = 0, 1, 2
 OFFLINE, STALE = 5, 7
+DISCONNECTED = -3
 _AGAIN = -1
 
 
@@ -80,6 +82,9 @@ _lib.trobot_get_stats.argtypes = [_handle, c.POINTER(Stats)]
 _lib.trobot_poll_event.argtypes = [_handle, c.POINTER(Event)]
 _lib.trobot_receiver_open.argtypes = [_handle, c.c_int, c.c_char_p, c.c_size_t, c.c_int, _out]
 _lib.trobot_sample.argtypes = [_handle, c.c_void_p, c.c_size_t, c.POINTER(_Info), c.c_int]
+_sample_for = getattr(_lib, "trobot_sample_for", None)
+if _sample_for is not None:
+    _sample_for.argtypes = [*_lib.trobot_sample.argtypes[:-1], c.c_uint32]
 _lib.trobot_sender_open.argtypes = [_handle, c.c_char_p, c.c_size_t, _out]
 _lib.trobot_send.argtypes = [_handle, c.c_char_p, c.c_size_t, c.POINTER(c.c_uint32)]
 _lib.trobot_send_once.argtypes = [
@@ -236,13 +241,46 @@ class Receiver(_Handle):
         self._board = board
         self._direction = direction
         self._name = name
+        self._closing = False
 
-    def sample(self, *, wait=True):
+    def close(self):
+        self._closing = True
+        super().close()
+
+    def sample(self, *, wait=True, timeout=None):
+        """timeout 以秒计，超时返回 None。默认等到有新样本或通道关闭。"""
+        if wait not in (False, True):
+            raise ValueError("wait must be a boolean")
+        if timeout is not None:
+            if not isfinite(timeout) or timeout < 0:
+                raise ValueError("timeout must be finite and non-negative")
+            if not wait and timeout:
+                raise ValueError("cannot specify a positive timeout with wait=False")
+            if timeout and _sample_for is None:
+                raise RuntimeError("timed reads require an updated libtrobot.so")
+            if timeout == 0:
+                wait = False
         data = c.create_string_buffer(self._size)
         info = _Info()
-        status = self._call(_lib.trobot_sample, data, self._size, c.byref(info), int(wait))
-        if status == _AGAIN:
-            return None
+        if not wait or _sample_for is None:
+            status = self._call(_lib.trobot_sample, data, self._size, c.byref(info), int(wait))
+            if status == _AGAIN:
+                return None
+        else:
+            # 在原生层等数据，空闲时定期让 Python 处理 Ctrl+C 和其他线程的 close。
+            deadline = None if timeout is None else monotonic() + timeout
+            while not self._closing:
+                ms = 200
+                if deadline is not None:
+                    remaining = min(ms / 1000, deadline - monotonic())
+                    ms = max(0, ceil(remaining * 1000))
+                status = self._call(_sample_for, data, self._size, c.byref(info), ms)
+                if status != _AGAIN:
+                    break
+                if deadline is not None and monotonic() >= deadline:
+                    return None
+            else:
+                raise ValueError("closed handle")
         _check(status)
         layout = self._layout
         if self._board is not None:
@@ -256,8 +294,8 @@ class Receiver(_Handle):
             payload = data.raw if layout is None else layout.unpack(data)
         return Sample(payload, info.generation, info.host_mono_ns, info.skipped)
 
-    def recv(self, *, wait=True):
-        frame = self.sample(wait=wait)
+    def recv(self, *, wait=True, timeout=None):
+        frame = self.sample(wait=wait, timeout=timeout)
         return None if frame is None else frame.data
 
 
@@ -325,6 +363,18 @@ class Board(_Handle):
         _check(self._call(_lib.trobot_generation, c.byref(generation)))
         return generation.value
 
+    @property
+    def status(self):
+        """本地连接状态，online、offline 或 disconnected。"""
+        generation = c.c_uint32()
+        code = self._call(_lib.trobot_generation, c.byref(generation))
+        if code == DISCONNECTED:
+            return "disconnected"
+        if code == OFFLINE:
+            return "offline"
+        _check(code)
+        return "online"
+
     def _schema(self, direction, name):
         with self._guard():
             generation = self._generation()
@@ -342,10 +392,10 @@ class Board(_Handle):
         """观察已经在 trobotd 入队的指令。"""
         return self.receiver(RX, name, mode=LATEST if latest else QUEUE)
 
-    def recv(self, name):
+    def recv(self, name, *, timeout=None):
         """订阅并接收一帧。持续读取请使用 subscribe。"""
         with self.subscribe(name) as reader:
-            return reader.recv()
+            return reader.recv(timeout=timeout)
 
     def send(self, name, /, *args, **fields):
         """发送一次，等指令离开 trobotd 的设备队列后返回请求号。"""

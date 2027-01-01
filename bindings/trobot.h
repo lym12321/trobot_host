@@ -43,6 +43,7 @@ int trobot_devices(trobot_device_fn visit, void *ctx);
 int trobot_open_single(trobot_board **out);
 int trobot_open(const char *name, trobot_board **out);
 int trobot_open_uid(const char *hex24, trobot_board **out);
+// 本地查询。服务断开返回 TROBOT_DISCONNECTED，板子离线返回 TROBOT_OFFLINE。
 int trobot_generation(const trobot_board *board, uint32_t *generation);
 
 typedef void (*trobot_channel_fn)(void *ctx, int direction, const char *name, uint16_t size);
@@ -73,6 +74,9 @@ int trobot_receiver_open(const trobot_board *board, int direction, const char *n
 // wait=1 等待数据，wait=0 暂无数据时返回 TROBOT_AGAIN。尺寸错误不消费样本。
 int trobot_sample(trobot_receiver *receiver, uint8_t *data, size_t size,
                   trobot_sample_info *info, int wait);
+// 最多等待 timeout_ms 毫秒。超时返回 TROBOT_AGAIN，0 表示立即检查。
+int trobot_sample_for(trobot_receiver *receiver, uint8_t *data, size_t size,
+                      trobot_sample_info *info, uint32_t timeout_ms);
 
 int trobot_sender_open(const trobot_board *board, const char *name, size_t size, trobot_sender **out);
 // 成功表示已在 trobotd 入队。最后一个 Writer 关闭时撤销尚未提交的指令。

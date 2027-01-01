@@ -3,6 +3,7 @@
 #include "trobot.h"
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -14,6 +15,8 @@
 #include <utility>
 
 namespace trobot {
+
+enum class connection { online, offline, disconnected };
 
 class error : public std::runtime_error {
 public:
@@ -190,6 +193,16 @@ public:
         return info;
     }
 
+    std::optional<trobot_sample_info> try_sample_for(std::span<uint8_t> data, std::chrono::milliseconds timeout) {
+        if (!std::in_range<uint32_t>(timeout.count())) throw std::invalid_argument("invalid timeout");
+        trobot_sample_info info;
+        const int status = trobot_sample_for(ptr_.get(), data.data(), data.size(), &info,
+                                             static_cast<uint32_t>(timeout.count()));
+        if (status == TROBOT_AGAIN) return std::nullopt;
+        detail::check(status);
+        return info;
+    }
+
 private:
     friend class board;
     receiver(const trobot_board *board, int dir, const char *name, size_t size, int mode) {
@@ -233,6 +246,13 @@ public:
     std::optional<sample_t<T>> try_sample() {
         std::array<uint8_t, wire<T>::size> buf;
         const auto info = raw_.try_sample(buf);
+        if (!info) return std::nullopt;
+        return decode(*info, buf);
+    }
+
+    std::optional<sample_t<T>> try_sample_for(std::chrono::milliseconds timeout) {
+        std::array<uint8_t, wire<T>::size> buf;
+        const auto info = raw_.try_sample_for(buf, timeout);
         if (!info) return std::nullopt;
         return decode(*info, buf);
     }
@@ -299,6 +319,15 @@ public:
     explicit board(const char *name) : board(name, trobot_open) {}
     static board open_uid(const char *hex24) { return board(hex24, trobot_open_uid); }
     void close() { ptr_.reset(); }
+
+    connection status() const {
+        uint32_t generation;
+        const int code = trobot_generation(ptr_.get(), &generation);
+        if (code == TROBOT_DISCONNECTED) return connection::disconnected;
+        if (code == TROBOT_OFFLINE) return connection::offline;
+        detail::check(code);
+        return connection::online;
+    }
 
     trobot::receiver receiver(int dir, const char *name, size_t size, int mode = TROBOT_QUEUE) const {
         return {ptr_.get(), dir, name, size, mode};
