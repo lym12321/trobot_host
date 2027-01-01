@@ -1,8 +1,8 @@
 //! Linux C ABI. 句柄由此库创建和释放，数据缓冲区始终归调用者。
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::task::{Context, Poll, Waker};
-use trobot_protocol::device::discovery::parse_uid;
+use trobot_protocol::device::discovery::{format_uid, parse_uid};
 use trobot_protocol::trobot::{self, Board, Direction, Error, Event, Mode, RawReceiver, RawSender, block_on};
 
 const INVALID: c_int = 1;
@@ -35,7 +35,7 @@ extern "C" fn trobot_error_string(code: c_int) -> *const c_char {
         0 => c"success",
         INVALID => c"invalid argument or closed handle",
         2 => c"board or channel not found",
-        3 => c"ambiguous board name",
+        3 => c"multiple matching boards, specify a unique name or UID",
         4 => c"writer busy or conflicting receiver mode",
         5 => c"device offline or writer expired",
         SIZE => c"payload size mismatch",
@@ -81,6 +81,28 @@ unsafe fn create<T>(out: *mut *mut T, open: impl FnOnce() -> Result<T>) -> c_int
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_devices(
+    visit: Option<extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int, *const c_char)>,
+    ctx: *mut c_void,
+) -> c_int {
+    call(|| {
+        let visit = visit.ok_or(INVALID)?;
+        for dev in block_on(trobot::list()).map_err(status)? {
+            let name = CString::new(dev.name).map_err(|_| PROTOCOL)?;
+            let uid = CString::new(format_uid(&dev.uid)).unwrap();
+            let transport = CString::new(dev.transport.unwrap_or("")).unwrap();
+            visit(ctx, name.as_ptr(), uid.as_ptr(), dev.online.into(), transport.as_ptr());
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_open_single(out: *mut *mut Board) -> c_int {
+    unsafe { create(out, || block_on(trobot::open_single()).map_err(status)) }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn trobot_open(name: *const c_char, out: *mut *mut Board) -> c_int {
     unsafe { create(out, || block_on(trobot::open(text(name)?)).map_err(status)) }
 }
@@ -93,6 +115,111 @@ unsafe extern "C" fn trobot_open_uid(hex24: *const c_char, out: *mut *mut Board)
         block_on(trobot::open_uid(&uid)).map_err(status)
     };
     unsafe { create(out, open) }
+}
+
+fn direction(dir: c_int) -> Result<Direction> {
+    match dir {
+        0 => Ok(Direction::Tx),
+        1 => Ok(Direction::Rx),
+        _ => Err(INVALID),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_generation(board: Option<&Board>, out: *mut u32) -> c_int {
+    call(|| {
+        if out.is_null() {
+            return Err(INVALID);
+        }
+        let state = board.ok_or(INVALID)?.state().map_err(status)?;
+        if !state.online {
+            return Err(5);
+        }
+        unsafe { out.write(state.generation) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_channels(
+    board: Option<&Board>, visit: Option<extern "C" fn(*mut c_void, c_int, *const c_char, u16)>,
+    ctx: *mut c_void,
+) -> c_int {
+    call(|| {
+        let board = board.ok_or(INVALID)?;
+        let visit = visit.ok_or(INVALID)?;
+        let state = board.state().map_err(status)?;
+        let tx = block_on(board.channels(Direction::Tx)).map_err(status)?;
+        let rx = block_on(board.channels(Direction::Rx)).map_err(status)?;
+        if board.state().map_err(status)? != state {
+            return Err(5);
+        }
+        for (dir, channels) in [(Direction::Tx, tx), (Direction::Rx, rx)] {
+            for ch in channels {
+                let name = CString::new(ch.name).map_err(|_| PROTOCOL)?;
+                visit(ctx, dir as c_int, name.as_ptr(), ch.size);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_schema(
+    board: Option<&Board>, dir: c_int, name: *const c_char,
+    visit: Option<extern "C" fn(*mut c_void, *const c_char, c_int, u16, u16)>, ctx: *mut c_void,
+    size: *mut u16, generation: *mut u32,
+) -> c_int {
+    call(|| {
+        let board = board.ok_or(INVALID)?;
+        let visit = visit.ok_or(INVALID)?;
+        if size.is_null() || generation.is_null() {
+            return Err(INVALID);
+        }
+        let dir = direction(dir)?;
+        let name = unsafe { text(name)? };
+        let state = board.state().map_err(status)?;
+        let ch = block_on(board.channel(dir, name)).map_err(status)?;
+        let fields = block_on(board.schema(dir, &ch)).map_err(status)?;
+        if board.state().map_err(status)? != state {
+            return Err(5);
+        }
+        for field in fields {
+            let name = CString::new(field.name).map_err(|_| PROTOCOL)?;
+            visit(ctx, name.as_ptr(), field.kind as c_int, field.offset, field.count);
+        }
+        unsafe {
+            size.write(ch.size);
+            generation.write(state.generation);
+        }
+        Ok(())
+    })
+}
+
+#[repr(C)]
+struct Stats {
+    tx_accepted: u32, tx_bytes: u32, tx_rejected: u32, tx_overwritten: u32,
+    rx_accepted: u32, rx_bytes: u32, rx_invalid: u32, sessions: u32,
+    queue_drop: u64, latest_overwrite: u64, write_failed: u64,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_get_stats(board: Option<&Board>, out: *mut Stats) -> c_int {
+    call(|| {
+        if out.is_null() {
+            return Err(INVALID);
+        }
+        let stats = block_on(board.ok_or(INVALID)?.stats()).map_err(status)?;
+        let d = stats.device;
+        let result = Stats {
+            tx_accepted: d.tx_accepted, tx_bytes: d.tx_bytes, tx_rejected: d.tx_rejected,
+            tx_overwritten: d.tx_overwritten, rx_accepted: d.rx_accepted, rx_bytes: d.rx_bytes,
+            rx_invalid: d.rx_invalid, sessions: d.sessions, queue_drop: stats.queue_drop,
+            latest_overwrite: stats.latest_overwrite, write_failed: stats.write_failed,
+        };
+        unsafe { out.write(result) };
+        Ok(())
+    })
 }
 
 #[repr(C)]
@@ -140,17 +267,13 @@ struct SampleInfo {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn trobot_receiver_open(
-    board: Option<&Board>, direction: c_int, name: *const c_char, size: usize, mode: c_int,
+    board: Option<&Board>, dir: c_int, name: *const c_char, size: usize, mode: c_int,
     out: *mut *mut Channel<RawReceiver>,
 ) -> c_int {
     let open = || {
         let board = board.ok_or(INVALID)?;
         let name = unsafe { text(name)? };
-        let dir = match direction {
-            0 => Direction::Tx,
-            1 => Direction::Rx,
-            _ => return Err(INVALID),
-        };
+        let dir = direction(dir)?;
         let mode = match mode {
             0 => Mode::Queue,
             1 => Mode::Latest,
@@ -226,6 +349,24 @@ unsafe extern "C" fn trobot_send(
         }
         let data = unsafe { std::slice::from_raw_parts(data, size) };
         let id = block_on(sender.raw.send(data)).map_err(status)?;
+        unsafe { request.write(id) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_send_once(
+    board: Option<&Board>, name: *const c_char, generation: u32, data: *const u8, size: usize,
+    request: *mut u32,
+) -> c_int {
+    call(|| {
+        let board = board.ok_or(INVALID)?;
+        let name = unsafe { text(name)? };
+        if request.is_null() || data.is_null() || !(1..=65535).contains(&size) {
+            return Err(INVALID);
+        }
+        let data = unsafe { std::slice::from_raw_parts(data, size) };
+        let id = block_on(board.send_once(name, data, generation)).map_err(status)?;
         unsafe { request.write(id) };
         Ok(())
     })

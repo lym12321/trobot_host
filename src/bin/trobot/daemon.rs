@@ -25,12 +25,13 @@ fn devices() -> Result<Vec<trobot::Device>> {
 
 fn open(target: Option<&str>) -> Result<Board> {
     let Some(target) = target else {
-        let mut online = devices()?.into_iter().filter(|d| d.online);
-        let dev = online.next().ok_or("no boards online, check 'trobot list' and the trobotd log")?;
-        if online.next().is_some() {
-            return Err("multiple boards online, specify BOARD or BOARD/CHANNEL using 'trobot list'".into());
-        }
-        return block_on(trobot::open_uid(&dev.uid)).map_err(connection_error);
+        return match block_on(trobot::open_single()) {
+            Err(trobot::Error::Offline) => Err("no boards online, check 'trobot list' and the trobotd log".into()),
+            Err(trobot::Error::Status(ipc::AMBIGUOUS)) => {
+                Err("multiple boards online, specify BOARD or BOARD/CHANNEL using 'trobot list'".into())
+            }
+            result => result.map_err(connection_error),
+        };
     };
     let result = if let Some(uid) = parse_uid(target) {
         block_on(trobot::open_uid(&uid))

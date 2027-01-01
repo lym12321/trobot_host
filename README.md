@@ -14,6 +14,19 @@ trobot echo test --count 3
 
 只有一块板在线时，`channels`、`stats`、`echo`、`observe`、`send`、`record` 和通道测速都可以省略板名。多板时指定目标，例如 `trobot stats board` 或 `trobot echo board/test`。两块在线板重名时用[完整 UID](#多板并接)。
 
+运行一次 [`./install.sh`](#linux-安装与卸载) 后，Python 可以直接按板端字段名收发。
+
+```python
+import trobot
+
+with trobot.Board() as board:
+    data = board.recv("test")
+    print(data.a, data.b, data.c)
+    board.send("rx_test", ctrl=123)
+```
+
+持续收发时，用 `board.subscribe("test")` 和 `board.sender("rx_test")` 各绑定一次，循环内调用 `recv()` 和 `send(ctrl=...)`。[多板选择、订阅和写入示例](bindings/README.md#python)
+
 ## 调试当前固件
 
 示例固件默认通过 USB Bulk 发布 `test`。Linux 上首次连接先检查 [USB 权限](#linux-usb-权限)，常驻运行见[安装用户服务](#安装用户服务)。直接调试时先停掉占用接口的服务，只连接一块目标板。Linux 默认编入 USB 支持，Windows 用 `--features usb`，运行环境见[实板直连](#实板直连)。
@@ -116,18 +129,21 @@ TX 1  drive  20 B
   +0  sample_us  u32
   +4  speed  f32[4]
 RX 1  cmd  12 B
-  NO_SCHEMA
+  +0  vx  f32
+  +4  vy  f32
+  +8  rotate  f32
 ```
 
-`+4` 表示从载荷起点偏移 4 字节。`NO_SCHEMA` 表示板端省略了字段描述，双方按约定的 12 B 布局使用 `cmd`。
+`+4` 表示从载荷起点偏移 4 字节。旧模拟板的 `cmd` 若显示 `NO_SCHEMA`，重新编译新版模拟板即可按字段名发送。
 
 ## 双向收发
 
 按字段发送时，列出全部字段，每个字段写一次，数组用逗号分隔，例如 `xy=-2,4660`。CLI 按字段偏移和类型编码，检查整数范围、浮点数是否有限以及数组长度。字段表省略了成员或填充字节时，用 `--raw` 给出整个载荷的十六进制字节串。
 
-模拟板的 `cmd` 没有字段表。发送三个小端 `f32` 值 `(1, 0, -0.5)` 后，模拟板终端会打印 `vx=1 vy=0 rotate=-0.5`。
+下列两条命令任选一条。模拟板终端会打印 `vx=1 vy=0 rotate=-0.5`。
 
 ```sh
+cargo run -- /dev/pts/2 send cmd vx=1 vy=0 rotate=-0.5
 cargo run -- /dev/pts/2 send cmd --raw 0000803f00000000000000bf
 ```
 
@@ -249,7 +265,7 @@ cargo run --offline --locked --example discover -- --daemon --schema
 
 ```sh
 cargo run -- send board/rx_test ctrl=123
-cargo run -- send chassis/cmd --raw 0000803f00000000000000bf
+cargo run -- send chassis/cmd vx=1 vy=0 rotate=-0.5
 ```
 
 共享模式的 `send` 临时申请该 RX 通道的写权限，已有写入者时提示 `writer busy`。看到 `submitted request=…` 表示 daemon 已将指令提交给传输层。执行结果需查看板端反馈。用 Ctrl+C 依次停止观察端和 `trobotd`。设备释放后可再次运行直连示例。
@@ -258,7 +274,7 @@ cargo run -- send chassis/cmd --raw 0000803f00000000000000bf
 
 在 ROS 2 Jazzy 上运行两个 Python 节点。控制节点收到四轮速度 `[1, 2, 3, 4]` 后发一条速度指令，模拟板终端会打印 `vx=1 vy=0 rotate=-0.5`。
 
-先为 ROS 2 使用的 Python [安装 SDK](#linux-安装与卸载)，再按 [Linux 多进程共享](#linux-多进程共享) 启动 PTY 模拟板和 `trobotd`。在上位机仓库根目录打开一个终端，启动[适配节点](examples/ros2/bridge.py)。
+先为 ROS 2 使用的 Python [安装 SDK](#linux-安装与卸载)，再按 [Linux 多进程共享](#linux-多进程共享) 启动 PTY 模拟板和 `trobotd`。用 `trobot channels chassis --schema` 确认 `cmd` 列出了 `vx`、`vy`、`rotate`。在上位机仓库根目录打开一个终端，启动[适配节点](examples/ros2/bridge.py)。
 
 ```sh
 source /opt/ros/jazzy/setup.bash
@@ -333,15 +349,22 @@ end 1
 
 ## Rust SDK
 
-[peer](examples/peer.rs) 用 `Wire` 定义轮速和指令的字节布局。也可以在异步函数中直接用定长字节数组收发。
+[peer](examples/peer.rs) 用 `trobot::wire!` 按声明顺序编解码多字段载荷。定宽整数、浮点数和定长数值数组可以直接作为通道类型。
 
 ```rust
 use trobot_protocol::trobot;
 
-let board = trobot::open("chassis").await?;
-let mut drive = board.receiver::<[u8; 20]>("drive").await?;
-if let Some(sample) = drive.sample().await? {
-    println!("{} ns  {:?}", sample.host_mono_ns, sample.data);
+trobot::wire! {
+    struct Drive {
+        sample_us: u32,
+        speed: [f32; 4],
+    }
+}
+
+let board = trobot::open_single().await?;
+let mut drive = board.receiver::<Drive>("drive").await?;
+if let Some(state) = drive.recv().await? {
+    println!("{} us  {:?}", state.sample_us, state.speed);
 }
 drive.close().await?;
 ```

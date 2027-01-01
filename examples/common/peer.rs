@@ -1,45 +1,15 @@
 use std::future::poll_fn;
 use std::task::Poll::{Pending, Ready};
-use trobot_protocol::trobot::{self, Board, Error, Event, Mode, Receiver, Result, Wire};
+use trobot_protocol::trobot::{self, Board, Error, Event, Mode, Receiver, Result};
 
-struct Drive {
-    sample_us: u32,
-    speed: [f32; 4],
-}
-
-impl Wire for Drive {
-    const SIZE: usize = 20;
-
-    fn encode(&self, dst: &mut [u8]) {
-        dst[..4].copy_from_slice(&self.sample_us.to_le_bytes());
-        dst[4..].copy_from_slice(self.speed.map(f32::to_le_bytes).as_flattened());
-    }
-
-    fn decode(src: &[u8]) -> Result<Self> {
-        let ([sample, a, b, c, d], []) = src.as_chunks::<4>() else {
-            return Err(Error::Protocol);
-        };
-        Ok(Self {
-            sample_us: u32::from_le_bytes(*sample),
-            speed: [*a, *b, *c, *d].map(f32::from_le_bytes),
-        })
+trobot::wire! {
+    struct Drive {
+        sample_us: u32,
+        speed: [f32; 4],
     }
 }
 
-struct Command([f32; 3]);
-
-impl Wire for Command {
-    const SIZE: usize = 12;
-
-    fn encode(&self, dst: &mut [u8]) {
-        dst.copy_from_slice(self.0.map(f32::to_le_bytes).as_flattened());
-    }
-
-    fn decode(src: &[u8]) -> Result<Self> {
-        let ([x, y, z], []) = src.as_chunks::<4>() else { return Err(Error::Protocol) };
-        Ok(Self([*x, *y, *z].map(f32::from_le_bytes)))
-    }
-}
+type Command = [f32; 3];
 
 async fn next(
     board: &mut Board, drive: &mut Receiver<Drive>, mut observer: Option<&mut Receiver<Command>>,
@@ -53,7 +23,7 @@ async fn next(
             println!("generation={} online={}", state.generation, state.online);
         } else if let Some(cmd) = &mut observer && let Ready(sample) = cmd.poll_sample(cx) {
             let cmd = sample?.ok_or(Error::Invalidated)?;
-            println!("cmd {} {:?}", cmd.host_mono_ns, cmd.data.0);
+            println!("cmd {} {:?}", cmd.host_mono_ns, cmd.data);
         } else if let Ready(sample) = drive.poll_sample(cx) {
             let sample = sample?.ok_or(Error::Invalidated)?;
             let Drive { sample_us, speed } = sample.data;
@@ -77,7 +47,7 @@ async fn peer(watch: bool) -> Result<()> {
 
     let mut cmd = board.sender::<Command>("cmd").await?;
     let mut drive = board.receiver::<Drive>("drive").await?;
-    cmd.send(&Command([1.0, 0.0, -0.5])).await?;
+    cmd.send(&[1.0, 0.0, -0.5]).await?;
     for _ in 0..3 {
         next(&mut board, &mut drive, None).await?;
     }

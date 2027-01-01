@@ -1,27 +1,60 @@
 # Linux SDK 绑定
 
-在 Linux 启动 [模拟板与 trobotd](../README.md#linux-多进程共享) 后，C、C++ 和 Python 程序可以同时读取轮速。三者共用 Rust SDK 构建的 `libtrobot.so`。绑定时 SDK 检查通道方向、名称和载荷长度。字段的顺序、类型和填充由应用与板端约定。
+Python、C++20 和 C 通过同一个 `libtrobot.so` 连接 [`trobotd`](../README.md#linux-多进程共享)。用 `trobot channels --schema` 查看板端发布的 TX 通道、接收指令的 RX 通道及各自的字段。
 
 ## Python
 
-在主机仓库根目录运行一次 `./install.sh`，随后可以从任意目录 `import trobot`。[安装与卸载](../README.md#linux-安装与卸载)使用同一个 Python 环境。
+在主机仓库根目录运行一次 [`./install.sh`](../README.md#linux-安装与卸载)，随后可以从任意目录 `import trobot`。启动 `trobotd`，接入一块运行示例固件的板。
 
-启动模拟板与 `trobotd` 后，运行下例打印三帧时间戳和轮速 `(1.0, 2.0, 3.0, 4.0)`。
+```python
+import trobot
 
-```sh
-python3 - <<'PY'
+with trobot.Board() as board:
+    data = board.recv("test")
+    print(data.a, data.b, data.c)
+    board.send("rx_test", ctrl=123)
+```
+
+`Board()` 自动打开唯一在线的板。用 `trobot.devices()` 查看名称、UID、在线状态和连接方式。多板时用 `trobot.Board("chassis")` 指定名称，同名时用 `trobot.Board(uid="0034002E3438511535313039")` 指定 UID。打开后用 `board.channels()` 列出通道、方向和字节数，用 `board.stats()` 查看统计。
+
+`board.recv(name)` 临时订阅并等待一帧。`board.send(name, **fields)` 申请写权限，等待指令离开设备队列再释放，适合发完即退出的脚本。需要确认执行结果时查看板端反馈。
+
+### 持续收发
+
+用[模拟底盘](../README.md#查看模拟板的通道)运行下例。`subscribe` 订阅板端数据，`sender` 持有写权限，`observe` 观察已入队的指令。`Board` 退出时自动关闭这些按字段绑定的通道。
+
+```python
+import trobot
+
+with trobot.Board("chassis") as board:
+    drive = board.subscribe("drive", latest=True)
+    cmd = board.sender("cmd")
+    observed = board.observe("cmd")
+
+    for vx in (1.0, 0.5, 0.0):
+        state = drive.recv()
+        print(state.sample_us, state.speed)
+        cmd.send(vx=vx, vy=0.0, rotate=-0.5)
+        print(observed.recv().vx)
+```
+
+`drive.recv()` 返回业务数据，数组字段为元组。`drive.sample()` 额外提供 `generation`、`host_mono_ns` 和 `skipped`，业务数据在 `sample.data` 中。两者都支持 `wait=False`，暂无样本时返回 `None`。默认按队列读取，`latest=True` 只保留最新一帧。[ROS 2 示例](../examples/ros2/bridge.py)
+
+SDK 按会话缓存板端字段表。重连后，读者用新表解析首帧及后续样本。按名称发送时需给出全部字段，顺序任意。数组按长度传入序列，整数须在类型范围内，浮点数须为有限值。
+
+### 手动指定布局
+
+板端省略整张字段表时，`recv()` 返回 `bytes`。字段表不完整时可以读出列出的字段。以上两种情况都可以用 `board.send("cmd", payload)` 传入完整载荷。已知布局时，显式传入小端 `struct.Struct` 按元组收发，或传入字节数按原始字节收发。显式绑定的通道独立关闭。
+
+```python
 import struct
 import trobot
 
-DRIVE = struct.Struct("<I4f")
-with trobot.Board("chassis") as board, board.receiver(trobot.TX, "drive", DRIVE) as drive:
-    for _ in range(3):
-        frame = drive.sample()
-        print(frame.generation, frame.host_mono_ns, frame.data[1:])
-PY
+with trobot.Board("chassis") as board:
+    with board.receiver(trobot.TX, "drive", struct.Struct("<I4f")) as drive:
+        print(drive.recv())
+    board.send("cmd", struct.pack("<3f", 1.0, 0.0, -0.5))
 ```
-
-也可用 `trobot.Board(uid="0034002E3438511535313039")`，传入设备列表显示的完整 UID。[Python 绑定](trobot.py) 接受以 `<` 开头的小端 `struct.Struct`，收发的值是元组。传入字节数时按原始字节收发，读回独立的 `bytes`。只取数据用 `recv()`，需要时间戳等信息用 `sample()`。两者都支持 `wait=False`，暂无数据返回 `None`。示例见 [ROS 2 适配节点](../examples/ros2/bridge.py)。
 
 调试源码时，在仓库根目录构建动态库，临时指定模块和库的搜索路径。
 
@@ -30,29 +63,9 @@ cargo build --offline --locked --release --manifest-path bindings/Cargo.toml --t
 PYTHONPATH=bindings LD_LIBRARY_PATH=target/release python3 -B -c 'import trobot; print(trobot.__file__)'
 ```
 
-### 写入和观察
-
-让 Writer 覆盖整个控制周期。以下代码在同一连接观察指令入队，模拟板终端的 `cmd seq=…` 表示板端实际收到。
-
-```python
-import struct
-import trobot
-
-CMD = struct.Struct("<3f")
-with (
-    trobot.Board("chassis") as board,
-    board.sender("cmd", CMD) as writer,
-    board.receiver(trobot.RX, "cmd", CMD) as observed,
-    board.receiver(trobot.TX, "drive", struct.Struct("<I4f")) as drive,
-):
-    for vx in (1.0, 0.5, 0.0):
-        request = writer.send((vx, 0.0, -0.5))
-        print(request, observed.recv(), drive.sample().host_mono_ns)
-```
-
 ## C++20
 
-将下例保存为 `drive.cc`。在小端主机上，`trobot::fields` 按列出的顺序连续编解码定宽整数、`float`、`double` 及其 C 数组，跳过主机结构体的填充。模拟板的 `drive` 为 20 字节，`cmd` 为 12 字节。
+在小端主机上，可以直接绑定由定宽整数、`float`、`double` 和定长数值数组组成的无填充聚合结构体。SDK 在绑定和读通道重连时核对板端字段表的长度、标量类型和偏移。同类型字段的顺序由双方约定。将下例保存为 `drive.cc`。
 
 ```cpp
 #include "trobot.hpp"
@@ -67,14 +80,8 @@ struct cmd_t {
     float vx, vy, rotate;
 };
 
-template <>
-struct trobot::wire<drive_t> : trobot::fields<drive_t, &drive_t::sample_us, &drive_t::speed> {};
-
-template <>
-struct trobot::wire<cmd_t> : trobot::fields<cmd_t, &cmd_t::vx, &cmd_t::vy, &cmd_t::rotate> {};
-
 int main() {
-    auto board = trobot::board::open_uid("0034002E3438511535313039");
+    trobot::board board;
     auto drive = board.receiver<drive_t>("drive", TROBOT_LATEST);
     auto cmd = board.sender<cmd_t>("cmd");
     auto observed = board.observer<cmd_t>("cmd");
@@ -95,13 +102,22 @@ g++ -std=c++20 -Ibindings drive.cc -Ltarget/release -ltrobot -o drive
 LD_LIBRARY_PATH=target/release ./drive
 ```
 
-`recv()` 返回业务值，`sample()` 还带有 `generation`、`host_mono_ns` 和 `skipped`。非阻塞的 `try_sample()` 在暂无数据时返回 `std::nullopt`。板端载荷含填充或需要自定义转换时，可直接特化 [`trobot::wire<T>`](trobot.hpp)，提供常量 `size` 和所需的静态函数 `T decode(std::span<const uint8_t, size>)`、`void encode(const T &, std::span<uint8_t, size>)`。编码时写满整个缓冲区。
+`trobot::board board;` 选择唯一在线的板。多板时用 `trobot::board board("chassis");` 或 `trobot::board::open_uid("0034002E3438511535313039")`。`recv()` 返回业务值，`sample()` 还带有 `generation`、`host_mono_ns` 和 `skipped`。非阻塞的 `try_sample()` 在暂无数据时返回 `std::nullopt`。
+
+旧固件缺少字段表，或需要跳过主机结构体中的填充时，可显式指定按小端连续排列的成员。将下列特化放在 `main` 前。
+
+```cpp
+template <>
+struct trobot::wire<cmd_t> : trobot::fields<cmd_t, &cmd_t::vx, &cmd_t::vy, &cmd_t::rotate> {};
+```
+
+板端载荷含填充或需要自定义转换时，可直接特化 [`trobot::wire<T>`](trobot.hpp)，提供常量 `size` 和所需的静态函数 `T decode(std::span<const uint8_t, size>)`、`void encode(const T &, std::span<uint8_t, size>)`。编码时写满整个缓冲区。
 
 ## 原始字节和句柄
 
 [C 接口](trobot.h) 返回状态码。读写时传入与绑定长度相同的缓冲区，尺寸错误返回 `TROBOT_SIZE`，读队列保留原样本。C++ 通过 `board.receiver(TROBOT_TX, "drive", 20)`、`board.sender("cmd", 12)` 绑定原始字节，读写用 `std::span` 借用缓冲区。析构时释放句柄，主动 `close()` 可检查释放结果。C++ 和 Python 的 `trobot::error`、`trobot.Error` 都通过 `code` 提供 C 状态码。
 
-`send` 返回 `trobotd` 的入队请求号。每个 RX 通道由一个连接独占写入，同一连接的多个 Writer 共享权限。关闭最后一个 Writer 会撤销尚未提交的指令，已进入物理链路的帧会继续发送。需要确认送达时，由应用检查板端反馈。
+持续写入时，`sender.send` 返回 `trobotd` 的入队请求号。每个 RX 通道由一个连接独占写入，同一连接的多个 Writer 共享权限。关闭最后一个 Writer 会撤销尚未提交的指令，已进入物理链路的帧会继续发送。需要确认送达时，由应用检查板端反馈。
 
 每个进程分别打开设备，每个句柄须串行使用。Python 在 `fork` 后读写继承的句柄会抛出 `ValueError`。用 `with` 或显式 `close()` 等待释放确认。
 

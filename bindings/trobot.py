@@ -1,23 +1,51 @@
-"""Linux trobotd 客户端。通道按字节数或小端 struct.Struct 绑定。"""
+"""Linux trobotd 客户端。按板端字段名收发，也可指定小端 Struct 或字节数。"""
 import ctypes as c
+from contextlib import ExitStack
+from math import isfinite
 from os import getpid
 from pathlib import Path
-from struct import Struct
-from threading import Lock
+from struct import Struct, error as StructError
+from threading import RLock
+from types import SimpleNamespace
 from typing import NamedTuple, Union
-from weakref import finalize
+from weakref import WeakSet, finalize
 
 TX, RX = 0, 1
 QUEUE, LATEST = 0, 1
 WENT_OFFLINE, ONLINE, WRITE_FAILED = 0, 1, 2
 _AGAIN = -1
+_STALE = 7
 
 
 class Sample(NamedTuple):
-    data: Union[bytes, tuple]
+    data: Union[bytes, tuple, SimpleNamespace]
     generation: int
     host_mono_ns: int
     skipped: int
+
+
+class Device(NamedTuple):
+    name: str
+    uid: str
+    online: bool
+    transport: str
+
+
+class Channel(NamedTuple):
+    name: str
+    direction: str
+    size: int
+
+
+class Stats(c.Structure):
+    _fields_ = [(name, c.c_uint32) for name in (
+        "tx_accepted", "tx_bytes", "tx_rejected", "tx_overwritten",
+        "rx_accepted", "rx_bytes", "rx_invalid", "sessions",
+    )] + [(name, c.c_uint64) for name in ("queue_drop", "latest_overwrite", "write_failed")]
+
+    def __repr__(self):
+        values = ", ".join(f"{name}={getattr(self, name)}" for name, _ in self._fields_)
+        return f"Stats({values})"
 
 
 class _Info(c.Structure):
@@ -34,15 +62,29 @@ else:
     _lib = c.CDLL("libtrobot.so")
 _handle = c.c_void_p
 _out = c.POINTER(_handle)
+_device_fn = c.CFUNCTYPE(None, c.c_void_p, c.c_char_p, c.c_char_p, c.c_int, c.c_char_p)
+_channel_fn = c.CFUNCTYPE(None, c.c_void_p, c.c_int, c.c_char_p, c.c_uint16)
+_field_fn = c.CFUNCTYPE(None, c.c_void_p, c.c_char_p, c.c_int, c.c_uint16, c.c_uint16)
 _lib.trobot_error_string.argtypes = [c.c_int]
 _lib.trobot_error_string.restype = c.c_char_p
+_lib.trobot_devices.argtypes = [_device_fn, c.c_void_p]
+_lib.trobot_open_single.argtypes = [_out]
 _lib.trobot_open.argtypes = [c.c_char_p, _out]
 _lib.trobot_open_uid.argtypes = [c.c_char_p, _out]
+_lib.trobot_generation.argtypes = [_handle, c.POINTER(c.c_uint32)]
+_lib.trobot_channels.argtypes = [_handle, _channel_fn, c.c_void_p]
+_lib.trobot_schema.argtypes = [
+    _handle, c.c_int, c.c_char_p, _field_fn, c.c_void_p, c.POINTER(c.c_uint16), c.POINTER(c.c_uint32),
+]
+_lib.trobot_get_stats.argtypes = [_handle, c.POINTER(Stats)]
 _lib.trobot_poll_event.argtypes = [_handle, c.POINTER(Event)]
 _lib.trobot_receiver_open.argtypes = [_handle, c.c_int, c.c_char_p, c.c_size_t, c.c_int, _out]
 _lib.trobot_sample.argtypes = [_handle, c.c_void_p, c.c_size_t, c.POINTER(_Info), c.c_int]
 _lib.trobot_sender_open.argtypes = [_handle, c.c_char_p, c.c_size_t, _out]
 _lib.trobot_send.argtypes = [_handle, c.c_char_p, c.c_size_t, c.POINTER(c.c_uint32)]
+_lib.trobot_send_once.argtypes = [
+    _handle, c.c_char_p, c.c_uint32, c.c_char_p, c.c_size_t, c.POINTER(c.c_uint32),
+]
 _lib.trobot_board_close.argtypes = [_handle]
 _lib.trobot_receiver_close.argtypes = [_handle]
 _lib.trobot_sender_close.argtypes = [_handle]
@@ -63,6 +105,70 @@ def _text(name):
     if "\0" in name:
         raise ValueError("embedded NUL")
     return name.encode("ascii")
+
+
+def devices():
+    result = []
+
+    @_device_fn
+    def visit(ctx, name, uid, online, transport):
+        result.append(Device(name.decode(), uid.decode(), bool(online), transport.decode()))
+
+    _check(_lib.trobot_devices(visit, None))
+    return result
+
+
+class _Schema:
+    def __init__(self, board, direction, name):
+        fields = []
+
+        @_field_fn
+        def visit(ctx, field, kind, offset, count):
+            fields.append((field, kind, offset, count))
+
+        size, generation = c.c_uint16(), c.c_uint32()
+        _check(board._call(_lib.trobot_schema, direction, _text(name), visit, None,
+                           c.byref(size), c.byref(generation)))
+        self.size = size.value
+        self.generation = generation.value
+        self.fields = {}
+        for field, kind, offset, count in fields:
+            code = ("B", "b", "H", "h", "I", "i", "Q", "q", "f", "d")[kind - 1]
+            self.fields[field.decode()] = (Struct(f"<{count}{code}"), offset, count)
+        self.complete = sum(layout.size for layout, _, _ in self.fields.values()) == self.size
+
+    def decode(self, data):
+        if not self.fields:
+            return data.raw
+        values = {}
+        for name, (layout, offset, count) in self.fields.items():
+            value = layout.unpack_from(data, offset)
+            values[name] = value[0] if count == 1 else value
+        return SimpleNamespace(**values)
+
+    def encode(self, args, fields):
+        if args:
+            if len(args) != 1 or fields:
+                raise TypeError("pass one byte buffer or named fields")
+            data = args[0] if isinstance(args[0], bytes) else memoryview(args[0]).tobytes()
+            if len(data) != self.size:
+                raise ValueError(f"expected {self.size} bytes, got {len(data)}")
+            return data
+        if not self.complete:
+            raise ValueError("missing or incomplete schema, pass the entire payload as bytes")
+        if fields.keys() != self.fields.keys():
+            raise ValueError(f"expected fields {', '.join(self.fields)}, got {', '.join(fields)}")
+        data = bytearray(self.size)
+        for name, (layout, offset, count) in self.fields.items():
+            value = fields[name]
+            try:
+                items = (value,) if count == 1 else tuple(value)
+                if layout.format[-1] in "fd" and not all(map(isfinite, items)):
+                    raise ValueError("expected finite numbers")
+                layout.pack_into(data, offset, *items)
+            except (TypeError, ValueError, OverflowError, StructError) as error:
+                raise ValueError(f"{name}: {error}") from error
+        return bytes(data)
 
 
 def _layout(size):
@@ -89,13 +195,16 @@ class _Handle:
         self._release = finalize(self, _close, self._pid, close, ptr)
         # 退出时其他线程仍可能阻塞在 ctypes 中，让系统回收连接。
         self._release.atexit = False
-        self._lock = Lock()
+        self._lock = RLock()
 
-    def _call(self, fn, *args):
+    def _guard(self):
         if self._pid != getpid():
             raise ValueError("inherited handle, open a new board in this process")
+        return self._lock
+
+    def _call(self, fn, *args):
         # ctypes 调用会释放 GIL，同一指针的使用与释放必须互斥。
-        with self._lock:
+        with self._guard():
             if not self._release.alive:
                 raise ValueError("closed handle")
             return fn(self._ptr, *args)
@@ -120,10 +229,13 @@ class _Handle:
 
 
 class Receiver(_Handle):
-    def __init__(self, ptr, size, layout):
+    def __init__(self, ptr, size, layout, *, board=None, direction=None, name=None):
         super().__init__(ptr, _lib.trobot_receiver_close)
         self._size = size
         self._layout = layout
+        self._board = board
+        self._direction = direction
+        self._name = name
 
     def sample(self, *, wait=True):
         data = c.create_string_buffer(self._size)
@@ -132,7 +244,16 @@ class Receiver(_Handle):
         if status == _AGAIN:
             return None
         _check(status)
-        payload = data.raw if self._layout is None else self._layout.unpack(data)
+        layout = self._layout
+        if self._board is not None:
+            if info.generation != layout.generation:
+                layout = self._board._schema(self._direction, self._name)
+                if info.generation != layout.generation or self._size != layout.size:
+                    raise Error(_STALE)
+                self._layout = layout
+            payload = layout.decode(data)
+        else:
+            payload = data.raw if layout is None else layout.unpack(data)
         return Sample(payload, info.generation, info.host_mono_ns, info.skipped)
 
     def recv(self, *, wait=True):
@@ -145,9 +266,14 @@ class Sender(_Handle):
         super().__init__(ptr, _lib.trobot_sender_close)
         self._layout = layout
 
-    def send(self, data):
+    def send(self, /, *args, **fields):
         """返回 trobotd 入队请求号。关闭最后一个 Writer 会撤销尚未提交的指令。"""
-        if self._layout is not None:
+        if isinstance(self._layout, _Schema):
+            return self._send(self._layout.encode(args, fields))
+        return self._send(*args, **fields)
+
+    def _send(self, data):
+        if isinstance(self._layout, Struct):
             data = self._layout.pack(*data)
         elif not isinstance(data, bytes):
             data = memoryview(data).tobytes()
@@ -158,14 +284,86 @@ class Sender(_Handle):
 
 class Board(_Handle):
     def __init__(self, name=None, *, uid=None):
-        if (name is None) == (uid is None):
-            raise ValueError("specify either name or uid")
+        if name is not None and uid is not None:
+            raise ValueError("specify only one of name and uid")
         ptr = _handle()
-        if uid is None:
+        if uid is not None:
+            _check(_lib.trobot_open_uid(_text(uid), c.byref(ptr)))
+        elif name is not None:
             _check(_lib.trobot_open(_text(name), c.byref(ptr)))
         else:
-            _check(_lib.trobot_open_uid(_text(uid), c.byref(ptr)))
+            _check(_lib.trobot_open_single(c.byref(ptr)))
         super().__init__(ptr, _lib.trobot_board_close)
+        self._schemas = {}
+        self._channels = WeakSet()
+
+    def close(self):
+        if self._pid != getpid():
+            return
+        with self._lock, ExitStack() as stack:
+            stack.callback(super().close)
+            for channel in list(self._channels):
+                stack.callback(channel.close)
+
+    def channels(self):
+        result = []
+
+        @_channel_fn
+        def visit(ctx, direction, name, size):
+            result.append(Channel(name.decode(), "tx" if direction == TX else "rx", size))
+
+        _check(self._call(_lib.trobot_channels, visit, None))
+        return result
+
+    def stats(self):
+        stats = Stats()
+        _check(self._call(_lib.trobot_get_stats, c.byref(stats)))
+        return stats
+
+    def _generation(self):
+        generation = c.c_uint32()
+        _check(self._call(_lib.trobot_generation, c.byref(generation)))
+        return generation.value
+
+    def _schema(self, direction, name):
+        with self._guard():
+            generation = self._generation()
+            schema = self._schemas.get((direction, name))
+            if schema is None or schema.generation != generation:
+                schema = _Schema(self, direction, name)
+                self._schemas[direction, name] = schema
+            return schema
+
+    def subscribe(self, name, *, latest=False):
+        """订阅板端发布的数据，latest=True 时只保留最新一帧。"""
+        return self._reader(TX, name, latest)
+
+    def observe(self, name, *, latest=False):
+        """观察已经在 trobotd 入队的指令。"""
+        return self._reader(RX, name, latest)
+
+    def _reader(self, direction, name, latest):
+        with self._guard():
+            schema = self._schema(direction, name)
+            ptr = _handle()
+            mode = LATEST if latest else QUEUE
+            _check(self._call(_lib.trobot_receiver_open, direction, _text(name), schema.size, mode, c.byref(ptr)))
+            reader = Receiver(ptr, schema.size, schema, board=self, direction=direction, name=name)
+            self._channels.add(reader)
+            return reader
+
+    def recv(self, name):
+        """订阅并接收一帧。持续读取请使用 subscribe。"""
+        with self.subscribe(name) as reader:
+            return reader.recv()
+
+    def send(self, name, /, *args, **fields):
+        """发送一次，等指令离开 trobotd 的设备队列后返回请求号。"""
+        schema = self._schema(RX, name)
+        data = schema.encode(args, fields)
+        request = c.c_uint32()
+        _check(self._call(_lib.trobot_send_once, _text(name), schema.generation, data, len(data), c.byref(request)))
+        return request.value
 
     def receiver(self, direction, name, size, mode=QUEUE):
         if direction not in (TX, RX) or mode not in (QUEUE, LATEST):
@@ -175,11 +373,22 @@ class Board(_Handle):
         _check(self._call(_lib.trobot_receiver_open, direction, _text(name), size, mode, c.byref(ptr)))
         return Receiver(ptr, size, layout)
 
-    def sender(self, name, size):
-        size, layout = _layout(size)
-        ptr = _handle()
-        _check(self._call(_lib.trobot_sender_open, _text(name), size, c.byref(ptr)))
-        return Sender(ptr, layout)
+    def sender(self, name, size=None):
+        with self._guard():
+            if size is None:
+                layout = self._schema(RX, name)
+                size = layout.size
+            else:
+                size, layout = _layout(size)
+            ptr = _handle()
+            _check(self._call(_lib.trobot_sender_open, _text(name), size, c.byref(ptr)))
+            writer = Sender(ptr, layout)
+            if isinstance(layout, _Schema):
+                if self._generation() != layout.generation:
+                    writer.close()
+                    raise Error(_STALE)
+                self._channels.add(writer)
+            return writer
 
     def poll_event(self):
         event = Event()

@@ -37,8 +37,33 @@ typedef struct {
 
 // 返回 TROBOT_OK 时输出参数有效。错误字符串由库持有。
 const char *trobot_error_string(int status);
+// 回调在调用线程同步执行，字符串只在回调期间有效。旧版 daemon 的 transport 为空串。
+typedef void (*trobot_device_fn)(void *ctx, const char *name, const char *uid, int online, const char *transport);
+int trobot_devices(trobot_device_fn visit, void *ctx);
+int trobot_open_single(trobot_board **out);
 int trobot_open(const char *name, trobot_board **out);
 int trobot_open_uid(const char *hex24, trobot_board **out);
+int trobot_generation(const trobot_board *board, uint32_t *generation);
+
+typedef void (*trobot_channel_fn)(void *ctx, int direction, const char *name, uint16_t size);
+int trobot_channels(const trobot_board *board, trobot_channel_fn visit, void *ctx);
+
+enum {
+    TROBOT_U8 = 1, TROBOT_I8, TROBOT_U16, TROBOT_I16, TROBOT_U32, TROBOT_I32,
+    TROBOT_U64, TROBOT_I64, TROBOT_F32, TROBOT_F64
+};
+// 仅在字段表完整通过校验后回调。无字段表时仍返回通道长度和会话编号。
+typedef void (*trobot_field_fn)(void *ctx, const char *name, int type, uint16_t offset, uint16_t count);
+int trobot_schema(const trobot_board *board, int direction, const char *name, trobot_field_fn visit,
+                  void *ctx, uint16_t *size, uint32_t *generation);
+
+typedef struct {
+    uint32_t tx_accepted, tx_bytes, tx_rejected, tx_overwritten;
+    uint32_t rx_accepted, rx_bytes, rx_invalid, sessions;
+    uint64_t queue_drop, latest_overwrite, write_failed;
+} trobot_stats;
+int trobot_get_stats(const trobot_board *board, trobot_stats *out);
+
 // 取出一条事件，暂无事件返回 TROBOT_AGAIN。
 int trobot_poll_event(trobot_board *board, trobot_event *out);
 
@@ -52,6 +77,9 @@ int trobot_sample(trobot_receiver *receiver, uint8_t *data, size_t size,
 int trobot_sender_open(const trobot_board *board, const char *name, size_t size, trobot_sender **out);
 // 成功表示已在 trobotd 入队。最后一个 Writer 关闭时撤销尚未提交的指令。
 int trobot_send(trobot_sender *sender, const uint8_t *data, size_t size, uint32_t *request);
+// 使用 trobot_schema 返回的会话编号。等指令离开设备队列再释放临时 Writer。
+int trobot_send_once(const trobot_board *board, const char *name, uint32_t generation,
+                     const uint8_t *data, size_t size, uint32_t *request);
 
 // 每个句柄串行操作。close 接受 NULL，返回后即使报错句柄也已释放。
 int trobot_receiver_close(trobot_receiver *receiver);

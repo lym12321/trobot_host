@@ -257,8 +257,9 @@ impl Discovery {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum FieldType {
-    U8, I8, U16, I16, U32, I32, U64, I64, F32, F64,
+    U8 = 1, I8, U16, I16, U32, I32, U64, I64, F32, F64,
 }
 
 #[derive(Debug)]

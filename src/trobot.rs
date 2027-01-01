@@ -112,17 +112,91 @@ pub trait Wire: Sized {
     fn decode(src: &[u8]) -> Result<Self>;
 }
 
-impl<const N: usize> Wire for [u8; N] {
-    const SIZE: usize = N;
+macro_rules! scalar_wire {
+    ($($ty:ty),*) => {$(
+        impl Wire for $ty {
+            const SIZE: usize = size_of::<Self>();
+
+            fn encode(&self, dst: &mut [u8]) {
+                dst.copy_from_slice(&self.to_le_bytes());
+            }
+
+            fn decode(src: &[u8]) -> Result<Self> {
+                let bytes = src.try_into().map_err(|_| Error::Size {
+                    expected: Self::SIZE, actual: src.len(),
+                })?;
+                Ok(Self::from_le_bytes(bytes))
+            }
+        }
+    )*};
+}
+
+scalar_wire!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
+
+impl<T: Wire + Copy + Default, const N: usize> Wire for [T; N] {
+    const SIZE: usize = T::SIZE * N;
 
     fn encode(&self, dst: &mut [u8]) {
-        dst.copy_from_slice(self);
+        assert_eq!(dst.len(), Self::SIZE);
+        for (i, item) in self.iter().enumerate() {
+            item.encode(&mut dst[i * T::SIZE..(i + 1) * T::SIZE]);
+        }
     }
 
     fn decode(src: &[u8]) -> Result<Self> {
-        src.try_into().map_err(|_| Error::Size { expected: N, actual: src.len() })
+        if src.len() != Self::SIZE {
+            return Err(Error::Size { expected: Self::SIZE, actual: src.len() });
+        }
+        let mut items = [T::default(); N];
+        for (i, item) in items.iter_mut().enumerate() {
+            *item = T::decode(&src[i * T::SIZE..(i + 1) * T::SIZE])?;
+        }
+        Ok(items)
     }
 }
+
+/// 按声明顺序连续读写小端字段，忽略 Rust 结构体自身的填充。
+#[macro_export]
+macro_rules! wire {
+    ($(#[$attr:meta])* $vis:vis struct $name:ident {
+        $($field_vis:vis $field:ident: $ty:ty),+ $(,)?
+    }) => {
+        $(#[$attr])*
+        $vis struct $name { $($field_vis $field: $ty),+ }
+
+        impl $crate::trobot::Wire for $name {
+            const SIZE: usize = 0 $(+ <$ty as $crate::trobot::Wire>::SIZE)+;
+
+            fn encode(&self, dst: &mut [u8]) {
+                let mut rest = dst;
+                $(
+                    let (chunk, tail) = rest.split_at_mut(<$ty as $crate::trobot::Wire>::SIZE);
+                    <$ty as $crate::trobot::Wire>::encode(&self.$field, chunk);
+                    rest = tail;
+                )+
+                assert!(rest.is_empty());
+            }
+
+            fn decode(src: &[u8]) -> $crate::trobot::Result<Self> {
+                if src.len() != Self::SIZE {
+                    return Err($crate::trobot::Error::Size { expected: Self::SIZE, actual: src.len() });
+                }
+                let mut rest = src;
+                let data = Self {
+                    $($field: {
+                        let (chunk, tail) = rest.split_at(<$ty as $crate::trobot::Wire>::SIZE);
+                        rest = tail;
+                        <$ty as $crate::trobot::Wire>::decode(chunk)?
+                    }),+
+                };
+                debug_assert!(rest.is_empty());
+                Ok(data)
+            }
+        }
+    };
+}
+
+pub use crate::wire;
 
 pub struct Board {
     session: Shared,
@@ -131,8 +205,12 @@ pub struct Board {
 
 pub async fn list() -> Result<Vec<Device>> {
     let session = Session::connect()?;
-    let reply = match Session::call(&session, Op::ListTransports).await {
-        Err(Error::Status(ipc::INVALID)) => Session::call(&session, Op::List).await?,
+    devices(&session).await
+}
+
+async fn devices(session: &Shared) -> Result<Vec<Device>> {
+    let reply = match Session::call(session, Op::ListTransports).await {
+        Err(Error::Status(ipc::INVALID)) => Session::call(session, Op::List).await?,
         result => result?,
     };
     match reply {
@@ -141,17 +219,27 @@ pub async fn list() -> Result<Vec<Device>> {
     }
 }
 
+/// 仅有一块板在线时，按本次枚举的 UID 打开。
+pub async fn open_single() -> Result<Board> {
+    let session = Session::connect()?;
+    let mut online = devices(&session).await?.into_iter().filter(|dev| dev.online);
+    let dev = online.next().ok_or(Error::Offline)?;
+    if online.next().is_some() {
+        return Err(Error::Status(ipc::AMBIGUOUS));
+    }
+    Board::open(session, Op::OpenUid(&dev.uid)).await
+}
+
 pub async fn open(name: &str) -> Result<Board> {
-    Board::open(Op::OpenName(name)).await
+    Board::open(Session::connect()?, Op::OpenName(name)).await
 }
 
 pub async fn open_uid(uid: &[u8; 12]) -> Result<Board> {
-    Board::open(Op::OpenUid(uid)).await
+    Board::open(Session::connect()?, Op::OpenUid(uid)).await
 }
 
 impl Board {
-    async fn open(op: Op<'_>) -> Result<Self> {
-        let session = Session::connect()?;
+    async fn open(session: Shared, op: Op<'_>) -> Result<Self> {
         let Reply::Opened(uid) = Session::call(&session, op).await? else {
             return Err(Error::Protocol);
         };
@@ -286,6 +374,22 @@ impl Board {
     pub async fn raw_sender(&self, name: &str, size: usize) -> Result<RawSender> {
         let handle = Handle::bind(&self.session, Role::Writer, name, Mode::Queue, size).await?;
         Ok(RawSender { handle, size })
+    }
+
+    /// 单次写入。只在编码时的会话提交，等指令离开设备队列再释放写权限。
+    pub async fn send_once(&self, name: &str, data: &[u8], generation: u32) -> Result<u32> {
+        let mut writer = self.raw_sender(name, data.len()).await?;
+        let state = State { generation, online: true };
+        if self.state()? != state {
+            return Err(Error::Offline);
+        }
+        let request = writer.send(data).await?;
+        self.stats_after(u64::MAX).await?;
+        if self.state()? != state {
+            return Err(Error::Offline);
+        }
+        writer.close().await?;
+        Ok(request)
     }
 
     /// 独立录制 RX 入队样本。断线时保留未读样本，失败通知先于离线事件到达。

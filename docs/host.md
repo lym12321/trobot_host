@@ -36,7 +36,7 @@ Windows 直连用 Win32 COM 口，读写超时 500 ms。Linux 设 raw 模式和 
 
 Linux 上每个需要访问板子的进程通过 SDK 打开设备。同一进程内复用一个 `Board`，按 UID 绑定，使用通道名、方向和载荷长度查找句柄。Rust 直接使用 SDK，C、C++ 和 Python 通过 `libtrobot.so` 使用同一套 IPC。仅运行在上位机的业务数据由相关组件直接交换，目前 daemon 只路由设备通道。
 
-[ROS 2 示例](../README.md#ros-2-模拟底盘) 中，[适配节点](../examples/ros2/bridge.py) 持有 `Board` 和 `cmd` 的 Writer。定时器用 `LATEST` 和 `sample(wait=False)` 读取 `drive`，收到新轮速才发布 `sensor_msgs/JointState`。[控制节点](../examples/ros2/control.py) 返回 `geometry_msgs/Twist`，适配节点取 `linear.x`、`linear.y` 和 `angular.z`，按三个小端 f32 写入 `cmd`。正式应用需约定单位、坐标系及命令有效期。
+[ROS 2 示例](../README.md#ros-2-模拟底盘) 中，[适配节点](../examples/ros2/bridge.py) 用 `board.subscribe("drive", latest=True)` 订阅轮速，用 `board.sender("cmd")` 持有写权限。定时器调用 `recv(wait=False)`，收到新样本才把 `frame.speed` 发布到 `sensor_msgs/JointState`。[控制节点](../examples/ros2/control.py) 返回 `geometry_msgs/Twist`，适配节点将 `linear.x`、`linear.y` 和 `angular.z` 分别写入 `vx`、`vy`、`rotate`。正式应用需约定单位、坐标系及命令有效期。
 
 以底盘、导航和视觉为例，建议按下面的路径接入。表中业务字段由应用约定。
 
@@ -110,9 +110,9 @@ Host 时间统一取 CLOCK_MONOTONIC。TX 记录 daemon 收到完整消息的时
 
 ## SDK
 
-`trobot_protocol::trobot` 是 Linux 异步客户端。调用 `list()` 可取得名称、UID、在线状态和可选的传输方式。用 `open(name)` 或 `open_uid(&uid)` 打开设备。每次打开建立一条连接，返回的 `Board` 和它创建的所有句柄共用连接。
+`trobot_protocol::trobot` 是 Linux 异步客户端。调用 `list()` 可取得名称、UID、在线状态和可选的传输方式。`open_single()` 按唯一在线板的 UID 打开设备。没有在线板时返回 `Error::Offline`，多板在线时返回 `AMBIGUOUS`。用 `open(name)` 或 `open_uid(&uid)` 指定目标。每次打开建立一条连接，返回的 `Board` 和它创建的所有句柄共用连接。
 
-应用实现 [Wire](../src/trobot.rs)，指定载荷长度并按小端编解码。SDK 按方向和名称绑定，确认长度等于 `Wire::SIZE` 后才交出句柄。编解码在调用方执行，`encode` 应写满复用的发送区。需要原始字节时可直接使用 `[u8; N]`。
+[Wire](../src/trobot.rs) 支持定宽整数、`f32`、`f64` 和定长数值数组。用 [`trobot::wire!`](../README.md#rust-sdk) 声明结构体，字段按声明顺序紧密排列，多字节值用小端序。Rust 绑定检查方向、名称和 `Wire::SIZE`，应用负责对齐板端字段类型与顺序。自定义布局可实现 `Wire`，`encode` 应写满复用的发送区。原始字节用 `[u8; N]`。
 
 ```rust
 use trobot_protocol::trobot;
@@ -137,6 +137,7 @@ while let Some(state) = drive.recv().await? {
 | `recv()`、`sample()` | 前者返回业务值，后者还带 `generation` 和 `host_mono_ns`。普通读者离线时清空旧样本，等待恢复。读句柄失效返回 `None` |
 | `RawReceiver::is_invalidated()` | 刷新目录时检查旧句柄。返回 `true` 时，即使同名同长度通道再次出现，也要重新绑定 |
 | `sender::<T>(name)`、`send(&value)` | 申请 RX 写权限并写入。`send` 返回入队请求号。离线时 Writer 失效，即使同一设备恢复也要重新申请 |
+| `send_once(name, data, generation)` | 按编码时的会话编号发送一次，等待指令离开设备队列再释放临时 Writer。Python 的 `board.send` 自动传入字段表所属的会话编号 |
 | `state()`、`event()` | `state` 读取当前状态，`event` 按到达顺序取出状态变化和写失败通知。`WriteFailed` 含原会话、请求号和写句柄 |
 | `close().await` | 释放本地引用。最后一位使用者等待 daemon 确认。直接丢弃句柄时尽力排队释放 |
 
