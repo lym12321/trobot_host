@@ -4,7 +4,7 @@ Linux 和 Windows 可直连 TRobot Bridge。Linux 上还可通过 `trobotd` 让 
 
 ## Linux 上查看已连接的板
 
-启动 [`trobotd` 用户服务](#安装用户服务) 后，插入运行示例固件的板，在终端查看通道和三帧 `test` 数据。首次使用先[配置 USB 权限](#linux-usb-权限)。
+使用 TRobot 示例固件时，先在固件仓库[添加可选的 Bridge 组件](https://github.com/lym12321/trobot/blob/dev/readme.md#可选组件)，重新构建并烧录。首次连接先[配置 USB 权限](#linux-usb-权限)。启动 [`trobotd` 用户服务](#安装用户服务) 后，插入板子查看通道和三帧 `test` 数据。
 
 ```sh
 trobot list
@@ -288,7 +288,7 @@ source /opt/ros/jazzy/setup.bash
 python3 examples/ros2/control.py
 ```
 
-适配节点绑定模拟板的 UID，把 `drive` 的轮速发布到 `/trobot_demo/joint_states`，将 `/trobot_demo/cmd_vel` 的 `Twist` 写入 `cmd`。控制节点只使用 ROS 2。按 Ctrl+C 停止适配节点。模拟板掉线后写权限失效，重连后重新启动适配节点。
+适配节点绑定模拟板的 UID，把 `drive` 的轮速发布到 `/trobot_demo/joint_states`，将 `/trobot_demo/cmd_vel` 的 `Twist` 写入 `cmd`。模拟板掉线或 `trobotd` 重启后，节点等到原板的新轮速再申请写权限，等待期间丢弃收到的指令。按 Ctrl+C 停止适配节点。
 
 ## 多板并接
 
@@ -369,7 +369,7 @@ if let Some(state) = drive.recv().await? {
 drive.close().await?;
 ```
 
-同一个 `Board` 上的读写和查询共用一条连接。设备重连时，匹配的读通道自动恢复，写权限需要重新申请。队列策略、状态通知和关闭时序见 [SDK 说明](docs/host.md#sdk)。
+同一个 `Board` 上的读写和查询共用一条连接。设备掉线或 `trobotd` 重启后，SDK 按原 UID 自动恢复连接和匹配的读通道。写权限需要重新申请。队列策略、状态通知和关闭时序见 [SDK 说明](docs/host.md#sdk)。
 
 ## 协议库
 

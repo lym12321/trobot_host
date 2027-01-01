@@ -21,13 +21,13 @@ with trobot.Board() as board:
 
 ### 持续收发
 
-用[模拟底盘](../README.md#查看模拟板的通道)运行下例。`subscribe` 订阅板端数据，`sender` 持有写权限，`observe` 观察已入队的指令。`Board` 退出时自动关闭这些按字段绑定的通道。
+用[模拟底盘](../README.md#查看模拟板的通道)运行下例。`receiver("drive")` 从板端目录取得长度，按字段表解码轮速。`sender` 持有写权限，`observe` 观察已入队的指令。`Board` 退出时自动关闭这些按字段绑定的通道。
 
 ```python
 import trobot
 
 with trobot.Board("chassis") as board:
-    drive = board.subscribe("drive", latest=True)
+    drive = board.receiver("drive")
     cmd = board.sender("cmd")
     observed = board.observe("cmd")
 
@@ -38,7 +38,9 @@ with trobot.Board("chassis") as board:
         print(observed.recv().vx)
 ```
 
-`drive.recv()` 返回业务数据，数组字段为元组。`drive.sample()` 额外提供 `generation`、`host_mono_ns` 和 `skipped`，业务数据在 `sample.data` 中。两者都支持 `wait=False`，暂无样本时返回 `None`。默认按队列读取，`latest=True` 只保留最新一帧。[ROS 2 示例](../examples/ros2/bridge.py)
+`board.receiver("drive")` 等同于 `board.receiver(trobot.TX, "drive")` 或 `board.subscribe("drive")`。默认按队列读取。只取最新一帧可用 `board.receiver("drive", mode=trobot.LATEST)` 或 `board.subscribe("drive", latest=True)`。观察指令也可以写成 `board.receiver(trobot.RX, "cmd")`。
+
+`drive.recv()` 返回业务数据，数组字段为元组。`drive.sample()` 额外提供 `generation`、`host_mono_ns` 和 `skipped`，业务数据在 `sample.data` 中。两者都支持 `wait=False`，暂无样本时返回 `None`。[ROS 2 示例](../examples/ros2/bridge.py)
 
 SDK 按会话缓存板端字段表。重连后，读者用新表解析首帧及后续样本。按名称发送时需给出全部字段，顺序任意。数组按长度传入序列，整数须在类型范围内，浮点数须为有限值。
 
@@ -123,4 +125,6 @@ struct trobot::wire<cmd_t> : trobot::fields<cmd_t, &cmd_t::vx, &cmd_t::vy, &cmd_
 
 默认按队列读取，`LATEST` 只保留最新值。`skipped` 统计该读者本地丢弃或覆盖的样本数，含离线时清空的未读样本。`host_mono_ns` 取自主机 `CLOCK_MONOTONIC`，TX 记收齐时间，RX 记入队时间。
 
-长时间运行时，定期调用 `board.poll_event()` 直到为空。SDK 最多保留 256 条未读事件。可搭配非阻塞读在一个循环中处理数据和事件。写失败用 `generation` 和 `request` 定位。设备离线时阻塞读会等待，原设备恢复后匹配的读通道自动续订，Writer 需重新申请。`trobotd` 断开后重新打开设备和通道。
+设备掉线或 `trobotd` 重启后，继续使用原来的 `Board` 和读者。SDK 按首次打开的 UID 重连，自动续订名称、方向、长度一致的通道。阻塞读等待新样本，Python 的 `recv(wait=False)` 暂时返回 `None`。通道消失或长度改变时，原读者失效。
+
+离线时原 Writer 失效。收到新反馈后用 `board.sender("cmd")` 重新申请写权限，只发送新指令。长时间运行时，定期调用 `board.poll_event()` 直到为空。SDK 最多保留 256 条未读事件。写失败用 `generation` 和 `request` 定位。

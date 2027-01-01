@@ -8,6 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread;
+use std::time::Duration;
 
 const DATA_BUDGET: usize = 256 * 1024;
 const CONTROL_LIMIT: usize = 256;
@@ -66,6 +67,17 @@ pub(super) enum Role {
     Writer,
 }
 
+impl Role {
+    fn bind(self, name: &str, mode: Mode) -> Op<'_> {
+        match self {
+            Self::Tx => Op::Subscribe { name, mode },
+            Self::Observer => Op::Observe { name, mode },
+            Self::Recorder => Op::RecordRx(name),
+            Self::Writer => Op::Acquire(name),
+        }
+    }
+}
+
 #[derive(Default)]
 struct User {
     queue: VecDeque<Packet>,
@@ -84,12 +96,13 @@ struct Binding {
     role: Role,
     name: String,
     mode: Mode,
-    bound: Option<Result<(u32, usize)>>,
+    size: usize,
+    bound: Option<Result<u32>>,
     users: HashMap<usize, User>,
 }
 
 impl Binding {
-    fn finish(&mut self, result: Result<(u32, usize)>, wake: &mut Vec<Waker>) {
+    fn finish(&mut self, result: Result<u32>, wake: &mut Vec<Waker>) {
         self.bound = Some(result);
         for user in self.users.values_mut() {
             if self.role != Role::Recorder {
@@ -120,6 +133,8 @@ pub(super) struct Session {
     socket: Option<Arc<UnixStream>>,
     tx: Option<mpsc::SyncSender<Vec<u8>>>,
     error: Option<Error>,
+    uid: Option<[u8; 12]>,
+    generation_offset: u32,
     state: State,
     events: VecDeque<Event>,
     rx_failures: VecDeque<RxFailure>,
@@ -148,34 +163,58 @@ impl Session {
 
     pub fn connect() -> Result<Shared> {
         let path = ipc::socket_path().map_err(|e| Error::Io(e.kind()))?;
-        let (tx, rx) = mpsc::sync_channel(CONTROL_LIMIT);
+        let (tx, mut rx) = mpsc::sync_channel(CONTROL_LIMIT);
         let session = Self::new(tx);
         // 工作线程只持弱引用，最后一个 Board 或句柄离开时立即关闭 socket。
         let weak = Arc::downgrade(&session);
         thread::Builder::new().spawn(move || {
-            let result = UnixStream::connect(path).and_then(|socket| {
-                let socket = Arc::new(socket);
-                let Some(shared) = weak.upgrade() else { return Ok(()) };
+            let mut retry = false;
+            loop {
+                if retry {
+                    thread::sleep(Duration::from_millis(200));
+                    if weak.strong_count() == 0 {
+                        return;
+                    }
+                }
+                let socket = match UnixStream::connect(&path) {
+                    Ok(socket) => Arc::new(socket),
+                    Err(_) if retry => continue,
+                    Err(e) => return Self::stop(&weak, Error::Io(e.kind())),
+                };
+                let Some(shared) = weak.upgrade() else { return };
                 shared.lock().unwrap().socket = Some(socket.clone());
                 drop(shared);
 
-                let reader = socket.clone();
-                let owner = weak.clone();
-                thread::Builder::new().spawn(move || Self::read(&owner, &reader))?;
-                // 记录连接错误后再关闭队列，首次请求才能收到原始 I/O 错误。
-                for bytes in &rx {
-                    (&*socket).write_all(&bytes)?;
+                // 每条连接独占发送队列。写失败只唤醒读线程，由读线程统一处理断线。
+                let writer = socket.clone();
+                if let Err(e) = thread::Builder::new().spawn(move || {
+                    for bytes in &rx {
+                        if (&*writer).write_all(&bytes).is_err() {
+                            let _ = writer.shutdown(Shutdown::Both);
+                            break;
+                        }
+                    }
+                }) {
+                    return Self::stop(&weak, Error::Io(e.kind()));
                 }
-                Ok(())
-            });
-            if let Err(error) = result {
-                Self::stop(&weak, Error::Io(error.kind()));
+                let error = Self::read(&weak, &socket);
+                let Some(shared) = weak.upgrade() else { return };
+                let mut wake = Vec::new();
+                let next = shared.lock().unwrap().reconnect(error, &mut wake);
+                for waker in wake {
+                    waker.wake();
+                }
+                match next {
+                    Ok(queue) => rx = queue,
+                    Err(e) => return Self::stop(&weak, e),
+                }
+                retry = true;
             }
         }).map_err(|e| Error::Io(e.kind()))?;
         Ok(session)
     }
 
-    fn read(weak: &Weak<Mutex<Self>>, socket: &UnixStream) {
+    fn read(weak: &Weak<Mutex<Self>>, socket: &UnixStream) -> Error {
         let mut reader = BufReader::new(socket);
         let mut buf = Vec::new();
         let mut wake = Vec::new();
@@ -185,7 +224,7 @@ impl Session {
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => break Error::Protocol,
                 Err(_) => break Error::Disconnected,
             };
-            let Some(shared) = weak.upgrade() else { return };
+            let Some(shared) = weak.upgrade() else { return Error::Disconnected };
             let result = shared.lock().unwrap().dispatch(frame, opcode, &mut wake);
             for waker in wake.drain(..) {
                 waker.wake();
@@ -194,11 +233,42 @@ impl Session {
                 break error;
             }
         };
-        Self::stop(weak, error);
         if error == Error::Protocol {
+            let _ = socket.shutdown(Shutdown::Both);
             // shutdown 后只剩已到达的字节。丢弃它们，避免 Linux 在 close 时向对端发送 ECONNRESET。
             let _ = io::copy(&mut reader, &mut io::sink());
         }
+        error
+    }
+
+    fn reconnect(&mut self, error: Error, wake: &mut Vec<Waker>) -> Result<mpsc::Receiver<Vec<u8>>> {
+        let Some(uid) = self.uid else { return Err(error) };
+        if !matches!(error, Error::Disconnected | Error::Offline) {
+            return Err(error);
+        }
+        if let Some(socket) = self.socket.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        if self.state.online {
+            let generation = self.state.generation.wrapping_sub(self.generation_offset).wrapping_add(1);
+            self.notify(Op::State { generation, online: false }, wake)?;
+        }
+        for (_, pending) in self.pending.drain() {
+            pending.finish(Err(Error::Offline), wake);
+        }
+        self.bindings.retain(|_, binding| {
+            if binding.bound.is_none() && binding.size == 0 {
+                binding.finish(Err(Error::Offline), wake);
+            } else if matches!(binding.bound, Some(Ok(_))) {
+                // 保留已确认的读通道及其长度，旧 daemon 的句柄只能用于旧连接。
+                binding.bound = None;
+            }
+            !binding.users.is_empty()
+        });
+        let (tx, rx) = mpsc::sync_channel(CONTROL_LIMIT);
+        self.tx = Some(tx);
+        self.issue(Op::OpenUid(&uid), Weak::new())?;
+        Ok(rx)
     }
 
     fn stop(weak: &Weak<Mutex<Self>>, error: Error) {
@@ -247,8 +317,8 @@ impl Session {
 
     fn issue(&mut self, op: Op<'_>, answer: Weak<Mutex<Answer>>) -> Result<u32> {
         self.state()?;
-        if self.pending.len() >= CONTROL_LIMIT {
-            return Err(Error::Limit);
+        if self.uid.is_some() && !self.state.online && !matches!(op, Op::OpenUid(_) | Op::Close(_)) {
+            return Err(Error::Offline);
         }
         loop {
             self.next_request = self.next_request.wrapping_add(1).max(1);
@@ -259,14 +329,23 @@ impl Session {
             }
         }
         let request = self.next_request;
-        let bytes = Frame { request, op }.encode().map_err(|_| Error::Protocol)?;
+        let pending = self.enqueue(Frame { request, op }, answer)?;
+        self.pending.insert(request, pending);
+        Ok(request)
+    }
+
+    fn enqueue(&self, frame: Frame<'_>, answer: Weak<Mutex<Answer>>) -> Result<Pending> {
+        if self.pending.len() >= CONTROL_LIMIT {
+            return Err(Error::Limit);
+        }
+        let bytes = frame.encode().map_err(|_| Error::Protocol)?;
         let opcode = bytes[5] | 0x80;
         self.tx.as_ref().unwrap().try_send(bytes).map_err(|e| match e {
             mpsc::TrySendError::Full(_) => Error::Limit,
+            mpsc::TrySendError::Disconnected(_) if self.uid.is_some() => Error::Offline,
             mpsc::TrySendError::Disconnected(_) => Error::Disconnected,
         })?;
-        self.pending.insert(request, Pending { opcode, answer });
-        Ok(request)
+        Ok(Pending { opcode, answer })
     }
 
     pub async fn call(shared: &Shared, op: Op<'_>) -> Result<Reply> {
@@ -284,15 +363,29 @@ impl Session {
             return Err(Error::Protocol);
         }
         if let Some(binding) = self.bindings.get_mut(&request) {
+            self.pending.remove(&request);
+            let restoring = binding.size != 0;
             let bound = match op {
                 Op::Subscribed { handle, size } | Op::Observed { handle, size }
                 | Op::Acquired { handle, size } if handle != 0 && size != 0 => {
-                    Ok((handle, usize::from(size)))
+                    if restoring && binding.size != usize::from(size) {
+                        binding.finish(Err(Error::Invalidated), wake);
+                        if binding.users.is_empty() {
+                            self.bindings.remove(&request);
+                        }
+                        self.issue(Op::Close(handle), Weak::new())?;
+                        return Ok(());
+                    }
+                    binding.size = usize::from(size);
+                    Ok(handle)
                 }
+                Op::SubscribeError(ipc::OFFLINE) | Op::ObserveError(ipc::OFFLINE) if restoring => {
+                    return Err(Error::Offline);
+                }
+                Op::SubscribeError(_) | Op::ObserveError(_) if restoring => Err(Error::Invalidated),
                 Op::SubscribeError(s) | Op::ObserveError(s) | Op::AcquireError(s) => Err(status(s)),
                 _ => return Err(Error::Protocol),
             };
-            self.pending.remove(&request);
             binding.finish(bound, wake);
             if binding.users.is_empty() {
                 self.release(request, Weak::new())?;
@@ -307,11 +400,32 @@ impl Session {
                     uid: *d.uid, name: d.name.into(), online: d.online, transport: d.transport,
                 }).collect()))
             }
+            Op::Opened { uid, generation } if self.uid.is_some() => {
+                if self.uid != Some(*uid) {
+                    return Err(Error::Protocol);
+                }
+                self.pending.remove(&request);
+                // 新 daemon 可以从 1 重新计数。保持 SDK 会话号连续，避免复用旧字段表。
+                self.generation_offset = self.state.generation.wrapping_sub(generation);
+                for (&request, binding) in &self.bindings {
+                    if binding.bound.is_none() {
+                        let op = binding.role.bind(&binding.name, binding.mode);
+                        let pending = self.enqueue(Frame { request, op }, Weak::new())?;
+                        self.pending.insert(request, pending);
+                    }
+                }
+                return self.notify(Op::State { generation, online: true }, wake);
+            }
             Op::Opened { uid, generation } => {
+                self.uid = Some(*uid);
                 self.state = State { generation, online: true };
                 Ok(Reply::Opened(*uid))
             }
-            Op::ChannelInfo { generation, id, size } => Ok(Reply::Channel { generation, id, size }),
+            Op::OpenError(ipc::OFFLINE | ipc::NOT_FOUND) if self.uid.is_some() => return Err(Error::Offline),
+            Op::OpenError(s) if self.uid.is_some() => return Err(status(s)),
+            Op::ChannelInfo { generation, id, size } => Ok(Reply::Channel {
+                generation: generation.wrapping_add(self.generation_offset), id, size,
+            }),
             Op::Entry { dir, id, size, name } => {
                 Ok(Reply::Entry(dir, Channel { id, size, name: name.into() }))
             }
@@ -335,10 +449,11 @@ impl Session {
     fn notify(&mut self, op: Op<'_>, wake: &mut Vec<Waker>) -> Result<()> {
         let event = match op {
             Op::Data { handle, generation, host_mono_ns, data } => {
+                let generation = generation.wrapping_add(self.generation_offset);
                 if self.state.online && self.state.generation == generation {
                     for binding in self.bindings.values_mut() {
-                        if let Some(Ok((id, size))) = binding.bound && id == handle {
-                            if binding.role == Role::Writer || data.len() != size {
+                        if binding.bound == Some(Ok(handle)) {
+                            if binding.role == Role::Writer || data.len() != binding.size {
                                 return Err(Error::Protocol);
                             }
                             binding.deliver(generation, host_mono_ns, data, wake);
@@ -349,6 +464,7 @@ impl Session {
                 return Ok(());
             }
             Op::State { generation, online } => {
+                let generation = generation.wrapping_add(self.generation_offset);
                 self.state = State { generation, online };
                 if !online {
                     for binding in self.bindings.values_mut() {
@@ -366,7 +482,7 @@ impl Session {
             }
             Op::Invalidated(handle) => {
                 for binding in self.bindings.values_mut() {
-                    if matches!(binding.bound, Some(Ok((h, _))) if h == handle) {
+                    if binding.bound == Some(Ok(handle)) {
                         binding.finish(Err(Error::Invalidated), wake);
                         break;
                     }
@@ -374,11 +490,12 @@ impl Session {
                 return Ok(());
             }
             Op::WriteFailed { generation, request, handle } => {
-                Event::WriteFailed { generation, request, handle }
+                Event::WriteFailed { generation: generation.wrapping_add(self.generation_offset), request, handle }
             }
             Op::RxFailed { generation, handle, queued_ns, failed_ns, request, writer } => {
+                let generation = generation.wrapping_add(self.generation_offset);
                 let Some(binding) = self.bindings.values().find(|b| {
-                    b.role == Role::Recorder && matches!(b.bound, Some(Ok((h, _))) if h == handle)
+                    b.role == Role::Recorder && b.bound == Some(Ok(handle))
                 }) else { return Ok(()) };
                 if !self.state.online || generation != self.state.generation || queued_ns > failed_ns {
                     return Err(Error::Protocol);
@@ -403,11 +520,11 @@ impl Session {
 
     fn release(&mut self, key: u32, answer: Weak<Mutex<Answer>>) -> Result<bool> {
         let binding = &self.bindings[&key];
-        if !binding.users.is_empty() || binding.bound.is_none() {
+        if !binding.users.is_empty() || self.pending.contains_key(&key) {
             return Ok(false);
         }
         let binding = self.bindings.remove(&key).unwrap();
-        if self.error.is_none() && let Some(Ok((handle, _))) = binding.bound {
+        if self.error.is_none() && let Some(Ok(handle)) = binding.bound {
             if let Err(error) = self.issue(Op::Close(handle), answer) {
                 // 释放无法排队时断开连接，避免 Writer 永远留在 daemon。
                 if let Some(socket) = &self.socket {
@@ -449,15 +566,9 @@ impl Handle {
                 }
                 key
             } else {
-                let op = match role {
-                    Role::Tx => Op::Subscribe { name, mode },
-                    Role::Observer => Op::Observe { name, mode },
-                    Role::Recorder => Op::RecordRx(name),
-                    Role::Writer => Op::Acquire(name),
-                };
-                let key = s.issue(op, Weak::new())?;
+                let key = s.issue(role.bind(name, mode), Weak::new())?;
                 s.bindings.insert(key, Binding {
-                    role, name: name.into(), mode, bound: None, users: HashMap::new(),
+                    role, name: name.into(), mode, size: 0, bound: None, users: HashMap::new(),
                 });
                 key
             };
@@ -466,14 +577,14 @@ impl Handle {
             s.bindings.get_mut(&key).unwrap().users.insert(user, User::default());
             (Self { session: session.clone(), key, user }, s.state.generation)
         };
-        let (_, actual) = poll_fn(|cx| {
+        let actual = poll_fn(|cx| {
             let mut s = session.lock().unwrap();
             if role == Role::Writer && s.state()?.generation != generation {
                 return Poll::Ready(Err(Error::Offline));
             }
             let binding = s.bindings.get_mut(&handle.key).unwrap();
             if let Some(result) = binding.bound {
-                return Poll::Ready(result);
+                return Poll::Ready(result.map(|_| binding.size));
             }
             binding.users.get_mut(&handle.user).unwrap().waker = Some(cx.waker().clone());
             Poll::Pending
@@ -488,10 +599,10 @@ impl Handle {
         let mut s = self.session.lock().unwrap();
         s.state()?;
         let binding = s.bindings.get_mut(&self.key).unwrap();
-        match binding.bound.unwrap() {
-            Err(Error::Invalidated) => return Poll::Ready(Ok(None)),
-            Err(error) => return Poll::Ready(Err(error)),
-            Ok(_) => {}
+        match binding.bound {
+            Some(Err(Error::Invalidated)) => return Poll::Ready(Ok(None)),
+            Some(Err(error)) => return Poll::Ready(Err(error)),
+            _ => {}
         }
         let user = binding.users.get_mut(&self.user).unwrap();
         if let Some(sample) = user.queue.pop_front() {
@@ -521,13 +632,14 @@ impl Handle {
     }
 
     pub async fn write(&self, data: &[u8]) -> Result<u32> {
-        let (generation, handle) = {
-            let s = self.session.lock().unwrap();
-            let (handle, _) = s.bindings[&self.key].bound.unwrap()?;
-            (s.state.generation, handle)
-        };
-        let op = Op::Write { generation, handle, data };
-        match Session::call(&self.session, op).await? {
+        let answer = Arc::default();
+        {
+            let mut s = self.session.lock().unwrap();
+            let handle = s.bindings[&self.key].bound.ok_or(Error::Offline)??;
+            let generation = s.state.generation.wrapping_sub(s.generation_offset);
+            s.issue(Op::Write { generation, handle, data }, Arc::downgrade(&answer))?;
+        }
+        match wait(answer).await? {
             Reply::Written(request) => Ok(request),
             _ => Err(Error::Protocol),
         }
@@ -644,6 +756,44 @@ mod tests {
 
             let op = Op::Data { generation: 2, handle: 7, host_mono_ns: 4, data: &[3, 4] };
             assert_eq!(shared.lock().unwrap().notify(op, &mut Vec::new()), Err(Error::Protocol));
+        }
+    }
+
+    #[test]
+    fn daemon_restart_reopens_uid_and_checks_the_new_subscription() {
+        let (shared, rx) = connected();
+        let uid = [42; 12];
+        shared.lock().unwrap().uid = Some(uid);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut bind = Box::pin(Handle::bind(&shared, Role::Tx, "drive", Mode::Latest, 4));
+        assert!(bind.as_mut().poll(&mut cx).is_pending());
+        let bytes = rx.try_recv().unwrap();
+        let request = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap().request;
+        deliver(&shared, request, Op::Subscribed { handle: 7, size: 4 });
+        let Poll::Ready(Ok(mut reader)) = bind.as_mut().poll(&mut cx) else { panic!() };
+
+        for size in [4, 8] {
+            let next = shared.lock().unwrap().reconnect(Error::Disconnected, &mut Vec::new()).unwrap();
+            assert!(reader.poll_sample(&mut cx).is_pending());
+            let bytes = next.try_recv().unwrap();
+            let open = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap();
+            assert_eq!(open.op, Op::OpenUid(&uid));
+            deliver(&shared, open.request, Op::Opened { uid: &uid, generation: 1 });
+            let bytes = next.try_recv().unwrap();
+            let sub = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap();
+            assert_eq!(sub.op, Op::Subscribe { name: "drive", mode: Mode::Latest });
+            deliver(&shared, sub.request, Op::Subscribed { handle: 3, size });
+            if size == 4 {
+                deliver(&shared, 0, Op::Data {
+                    generation: 1, handle: 3, host_mono_ns: 10, data: &[1, 2, 3, 4],
+                });
+                let Poll::Ready(Ok(Some(sample))) = reader.poll_sample(&mut cx) else { panic!() };
+                assert_eq!(sample.generation, 2);
+            } else {
+                assert!(reader.is_invalidated());
+                let bytes = next.try_recv().unwrap();
+                assert_eq!(Frame::decode(&mut bytes.as_slice()).unwrap().unwrap().op, Op::Close(3));
+            }
         }
     }
 

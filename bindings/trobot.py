@@ -13,8 +13,8 @@ from weakref import WeakSet, finalize
 TX, RX = 0, 1
 QUEUE, LATEST = 0, 1
 WENT_OFFLINE, ONLINE, WRITE_FAILED = 0, 1, 2
+OFFLINE, STALE = 5, 7
 _AGAIN = -1
-_STALE = 7
 
 
 class Sample(NamedTuple):
@@ -249,7 +249,7 @@ class Receiver(_Handle):
             if info.generation != layout.generation:
                 layout = self._board._schema(self._direction, self._name)
                 if info.generation != layout.generation or self._size != layout.size:
-                    raise Error(_STALE)
+                    raise Error(STALE)
                 self._layout = layout
             payload = layout.decode(data)
         else:
@@ -336,21 +336,11 @@ class Board(_Handle):
 
     def subscribe(self, name, *, latest=False):
         """订阅板端发布的数据，latest=True 时只保留最新一帧。"""
-        return self._reader(TX, name, latest)
+        return self.receiver(TX, name, mode=LATEST if latest else QUEUE)
 
     def observe(self, name, *, latest=False):
         """观察已经在 trobotd 入队的指令。"""
-        return self._reader(RX, name, latest)
-
-    def _reader(self, direction, name, latest):
-        with self._guard():
-            schema = self._schema(direction, name)
-            ptr = _handle()
-            mode = LATEST if latest else QUEUE
-            _check(self._call(_lib.trobot_receiver_open, direction, _text(name), schema.size, mode, c.byref(ptr)))
-            reader = Receiver(ptr, schema.size, schema, board=self, direction=direction, name=name)
-            self._channels.add(reader)
-            return reader
+        return self.receiver(RX, name, mode=LATEST if latest else QUEUE)
 
     def recv(self, name):
         """订阅并接收一帧。持续读取请使用 subscribe。"""
@@ -365,13 +355,27 @@ class Board(_Handle):
         _check(self._call(_lib.trobot_send_once, _text(name), schema.generation, data, len(data), c.byref(request)))
         return request.value
 
-    def receiver(self, direction, name, size, mode=QUEUE):
+    def receiver(self, direction=TX, name=None, size=None, mode=QUEUE):
+        """只传通道名时订阅 TX。省略 size 时按板端字段表解码，无字段表则返回 bytes。"""
+        if isinstance(direction, str) and name is None:
+            name, direction = direction, TX
+        if name is None:
+            raise TypeError("missing channel name")
         if direction not in (TX, RX) or mode not in (QUEUE, LATEST):
             raise ValueError("invalid direction or mode")
-        size, layout = _layout(size)
-        ptr = _handle()
-        _check(self._call(_lib.trobot_receiver_open, direction, _text(name), size, mode, c.byref(ptr)))
-        return Receiver(ptr, size, layout)
+        with self._guard():
+            if size is None:
+                layout = self._schema(direction, name)
+                size = layout.size
+            else:
+                size, layout = _layout(size)
+            ptr = _handle()
+            _check(self._call(_lib.trobot_receiver_open, direction, _text(name), size, mode, c.byref(ptr)))
+            if isinstance(layout, _Schema):
+                reader = Receiver(ptr, size, layout, board=self, direction=direction, name=name)
+                self._channels.add(reader)
+                return reader
+            return Receiver(ptr, size, layout)
 
     def sender(self, name, size=None):
         with self._guard():
@@ -386,7 +390,7 @@ class Board(_Handle):
             if isinstance(layout, _Schema):
                 if self._generation() != layout.generation:
                     writer.close()
-                    raise Error(_STALE)
+                    raise Error(STALE)
                 self._channels.add(writer)
             return writer
 
