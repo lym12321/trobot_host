@@ -377,8 +377,7 @@ impl Server {
         }
         let port = &self.ports[i];
         if let Some(board) = port.info() && board.online {
-            eprintln!("{}: {} online (generation {}) {}",
-                      port.target, board.name, port.generation, format_uid(board.uid));
+            eprintln!("{}: {} online ({})", port.target, board.name, format_uid(board.uid));
         }
         Ok(())
     }

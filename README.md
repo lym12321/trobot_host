@@ -203,7 +203,7 @@ cargo run --offline --locked --bin trobotd -- /dev/pts/2
 cargo run --offline --locked --bin trobotd
 ```
 
-下面的示例使用模拟板。看到 `chassis online (generation 1)` 后，在第二个终端启动[观察端](examples/peer.rs)。
+下面的示例使用模拟板。看到 `chassis online` 后，在第二个终端启动[观察端](examples/peer.rs)。
 
 ```sh
 cargo run --offline --locked --example peer -- watch

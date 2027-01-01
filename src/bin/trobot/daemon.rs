@@ -383,14 +383,13 @@ fn stream(
         let active = if generation.is_some() { tracks.as_mut_slice() } else { &mut [] };
         match next(&mut board, active, start, deadline)? {
             None => continue,
-            Some(Update::Event(event)) => {
-                let Event::State(state) = event else {
-                    eprintln!("{event:?}");
-                    continue;
-                };
+            Some(Update::Event(Event::WriteFailed { request, handle, .. })) => {
+                eprintln!("write failed: request={request} handle={handle}");
+            }
+            Some(Update::Event(Event::State(state))) => {
                 let uid = display::uid(&board.uid());
                 if state.online {
-                    eprintln!("{uid} online (generation {})", state.generation);
+                    eprintln!("{uid} online");
                 } else {
                     eprintln!("{uid} offline, waiting for the same board to reconnect");
                 }
@@ -421,7 +420,7 @@ fn stream(
             Some(Update::Sample(i, sample)) => {
                 start = i + 1;
                 if Some(sample.generation) != generation {
-                    eprintln!("dropped sample during generation change");
+                    eprintln!("dropped sample during reconnect");
                     if let Some(log) = &mut log {
                         log.entry(format_args!("event {} dropped {} {}", now_ns(), sample.generation, tracks[i].ch.name), &[])?;
                     }
