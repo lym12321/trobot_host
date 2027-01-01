@@ -307,6 +307,11 @@ pub struct RawReceiver {
 pub type RawSample = Sample<Arc<[u8]>>;
 
 impl RawReceiver {
+    /// 重连时通道匹配或订阅失败后，旧句柄永久失效。
+    pub fn is_invalidated(&self) -> bool {
+        self.handle.is_invalidated()
+    }
+
     /// 换代前取完此会话已入队的录制样本，保留下一会话的数据。
     pub fn take_recorded(&mut self, generation: u32) -> Option<RawSample> {
         self.handle.take_recorded(generation)

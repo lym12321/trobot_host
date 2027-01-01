@@ -43,6 +43,7 @@ pub struct Client {
     next_handle: u32,
     input: Vec<u8>,
     output: VecDeque<Packet>,
+    restoring: Option<VecDeque<Packet>>,
     control_bytes: usize,
     data_bytes: usize,
     queue_drop: u64,
@@ -62,6 +63,7 @@ impl Client {
             next_handle: 1,
             input: Vec::new(),
             output: VecDeque::new(),
+            restoring: None,
             control_bytes: 0,
             data_bytes: 0,
             queue_drop: 0,
@@ -91,10 +93,11 @@ impl Client {
         let h = &mut self.handles[i];
         let handle = h.number;
         let request = std::mem::take(&mut h.waiting);
-        if status != 0 {
+        if status != 0 && request == 0 {
+            h.id = 0;
+        } else if status != 0 {
             self.handles.swap_remove(i);
-            let op = if request == 0 { Invalidated(handle) } else { SubscribeError(status) };
-            self.reply(request, op);
+            self.reply(request, SubscribeError(status));
         } else if request != 0 {
             self.reply(request, Subscribed { handle, size: ch.size });
         }
@@ -133,11 +136,13 @@ impl Client {
         }
         let handle = h.number;
         let recorded = h.record_after.is_some();
+        let latest = h.mode == Mode::Latest;
         let op = Data { generation, handle, host_mono_ns, data };
         let bytes = Frame { request: 0, op }.encode().unwrap();
-        if h.mode == Mode::Latest {
+        let output = self.restoring.as_mut().unwrap_or(&mut self.output);
+        if latest {
             // 已经发出第一个字节的帧必须写完。
-            if let Some(old) = self.output.iter_mut().rev().find(|p| p.handle == handle && p.sent == 0) {
+            if let Some(old) = output.iter_mut().rev().find(|p| p.handle == handle && p.sent == 0) {
                 old.bytes = bytes;
                 self.latest_overwrite += 1;
                 return;
@@ -148,18 +153,20 @@ impl Client {
             return;
         }
         self.data_bytes += bytes.len();
-        self.output.push_back(Packet { handle, recorded, bytes, sent: 0 });
+        output.push_back(Packet { handle, recorded, bytes, sent: 0 });
     }
 
     pub fn discard(&mut self, handle: Option<u32>) {
-        self.output.retain(|p| {
-            // 录制的入队记录须先于失败与离线通知到达。
-            if p.handle != 0 && p.sent == 0 && handle.map_or(!p.recorded, |n| n == p.handle) {
-                self.data_bytes -= p.bytes.len();
-                return false;
-            }
-            true
-        });
+        for queue in std::iter::once(&mut self.output).chain(&mut self.restoring) {
+            queue.retain(|p| {
+                // 录制的入队记录须先于失败与离线通知到达。
+                if p.handle != 0 && p.sent == 0 && handle.map_or(!p.recorded, |n| n == p.handle) {
+                    self.data_bytes -= p.bytes.len();
+                    return false;
+                }
+                true
+            });
+        }
     }
 
     pub fn offline(&mut self, generation: u32) {
@@ -186,20 +193,31 @@ impl Client {
     }
 
     pub fn rebind(&mut self, board: &Board) {
+        // 先确认的通道可能立即发样本。与正常输出共享预算，等 STATE 后再交付。
+        self.restoring = Some(VecDeque::new());
+        for h in &mut self.handles {
+            let dir = if h.role == Role::Tx { Direction::Tx } else { Direction::Rx };
+            // ID 从 1 开始。暂时标记未匹配项，恢复中断后可用原句柄再匹配。
+            h.id = board.channel(dir, &h.name, h.size).map_or(0, |ch| ch.id);
+            if h.record_after.is_some() {
+                h.record_after = Some(0);
+            }
+        }
+    }
+
+    pub fn online(&mut self, generation: u32) {
         let mut i = 0;
         while i < self.handles.len() {
-            let h = &mut self.handles[i];
-            let dir = if h.role == Role::Tx { Direction::Tx } else { Direction::Rx };
-            if let Some(ch) = board.channel(dir, &h.name, h.size) {
-                h.id = ch.id;
-                if h.record_after.is_some() {
-                    h.record_after = Some(0);
-                }
+            if self.handles[i].id != 0 {
                 i += 1;
             } else {
                 let old = self.handles.swap_remove(i);
                 self.reply(0, Invalidated(old.number));
             }
+        }
+        self.reply(0, State { generation, online: true });
+        if let Some(mut samples) = self.restoring.take() {
+            self.output.append(&mut samples);
         }
     }
 
@@ -261,4 +279,37 @@ impl Client {
         bytes.drain(..consumed);
         self.input = bytes;
     }
+}
+
+#[test]
+fn interrupted_restore_preserves_handles_and_discards_staged_samples() {
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let mut client = Client::new(socket);
+    let mut board = Board {
+        name: "board".into(), uid: [0; 12], max_payload: 480, rx: vec![],
+        tx: vec![
+            Channel { id: 1, name: "speed".into(), size: 1 },
+            Channel { id: 2, name: "temp".into(), size: 1 },
+        ],
+    };
+    let speed = client.register(Role::Tx, &board.tx[0], Mode::Latest, 0);
+    let temp = client.register(Role::Tx, &board.tx[1], Mode::Queue, 0);
+    board.tx[1].size = 2;
+    client.rebind(&board);
+    client.deliver(Role::Tx, 1, 2, 10, &[1]);
+    assert!(!client.writing());
+    client.discard(None);
+    assert_eq!(client.data_bytes, 0);
+
+    board.tx[1].size = 1;
+    client.rebind(&board);
+    assert_eq!(client.find(Role::Tx, 2).unwrap().number, temp);
+    client.deliver(Role::Tx, 1, 2, 20, &[2]);
+    client.deliver(Role::Tx, 1, 2, 30, &[3]);
+    assert_eq!(client.latest_overwrite, 1);
+    client.online(2);
+    assert_eq!(client.output.len(), 2);
+    assert_eq!(client.output[1].handle, speed);
+    let sample = Frame::decode(&mut client.output[1].bytes.as_slice()).unwrap().unwrap();
+    assert!(matches!(sample.op, Data { host_mono_ns: 30, data: [3], .. }));
 }

@@ -182,7 +182,9 @@ fn catalog(
                 continue;
             }
             // 原地更新目录，后续查询掉线时仍能取完已绑定通道的录制样本。
-            let old = tracks.iter().position(|t| t.dir == dir && t.ch.name == ch.name && t.ch.size == ch.size);
+            let old = tracks.iter().position(|t| {
+                t.dir == dir && t.ch.name == ch.name && t.ch.size == ch.size && !t.rx.is_invalidated()
+            });
             let index = if let Some(i) = old {
                 tracks[i].ch = ch;
                 tracks[i].fields = fields;

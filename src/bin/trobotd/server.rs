@@ -170,6 +170,9 @@ impl Port {
         eprintln!("{}: {error}", self.target);
         let Some(dev) = self.device.take() else { return };
         if !dev.online || self.uid.is_none() {
+            for client in &mut self.clients {
+                client.discard(None);
+            }
             return;
         }
         self.last_name = dev.board.unwrap().name;

@@ -171,7 +171,7 @@ impl Device {
         if !self.online {
             self.online = true;
             for client in &mut *clients {
-                client.reply(0, State { generation, online: true });
+                client.online(generation);
             }
         }
         // 查询发出后还能继续写。迟到的心跳回复不能覆盖后续写入。
@@ -279,11 +279,8 @@ impl Device {
         while !input.is_empty() {
             let Some(msg) = self.codec.next(&mut input).map_err(protocol)? else { continue };
             if msg.id != 0 {
-                if !self.online {
-                    continue;
-                }
                 let idx = msg.id as usize - 1;
-                let Some(ch) = self.board.as_ref().unwrap().tx.get(idx) else { continue };
+                let Some(ch) = self.board.as_ref().and_then(|b| b.tx.get(idx)) else { continue };
                 if !self.confirmed[idx] || msg.payload.len() != ch.size as usize {
                     continue;
                 }
@@ -468,6 +465,46 @@ fn restored_subscription_keeps_sample_after_ack() {
     let frame = Frame::decode(&mut input).unwrap().unwrap();
     assert!(matches!(frame.op, Data { generation: 2, handle: h, data: [42], .. } if h == handle));
     assert!(input.is_empty());
+}
+
+#[test]
+fn restoring_two_channels_delivers_both_first_samples_after_online() {
+    use std::os::unix::net::UnixStream;
+    use trobot_protocol::device::discovery::Channel;
+    use trobot_protocol::ipc::{Frame, Mode};
+
+    let (socket, mut reader) = UnixStream::pair().unwrap();
+    let mut client = Client::new(socket);
+    let speed = Channel { id: 1, name: "speed".into(), size: 1 };
+    let temp = Channel { id: 2, name: "temp".into(), size: 1 };
+    let first = client.register(Role::Tx, &speed, Mode::Queue, 0);
+    let second = client.register(Role::Tx, &temp, Mode::Queue, 0);
+    let (mut dev, mut peer) = device_with_tx(speed);
+    dev.board.as_mut().unwrap().tx.push(temp);
+    dev.confirmed.push(false);
+    client.rebind(dev.board.as_ref().unwrap());
+    let mut clients = [client];
+    dev.schedule(&mut clients, 2).unwrap();
+    for id in [1u8, 2] {
+        assert!(!clients[0].writing());
+        dev.write().unwrap();
+        let ack = Message { id: 0, payload: &[0x84, 0, id, 0, id, 0] };
+        let sample = Message { id: id.into(), payload: &[40 + id] };
+        peer.write_all(&[ack.encode_serial().unwrap(), sample.encode_serial().unwrap()].concat()).unwrap();
+        dev.read(&mut clients, &mut Some([0; 12]), 2).unwrap();
+    }
+    while clients[0].writing() {
+        clients[0].flush().unwrap();
+    }
+    drop(clients);
+    let mut buf = Vec::new();
+    let state = Frame::read_from(&mut reader, &mut buf).unwrap();
+    assert_eq!(state.op, State { generation: 2, online: true });
+    for (expected, byte) in [(first, 41), (second, 42)] {
+        let frame = Frame::read_from(&mut reader, &mut buf).unwrap();
+        assert!(matches!(frame.op, Data { generation: 2, handle, data, .. }
+            if handle == expected && data == [byte]));
+    }
 }
 
 #[test]

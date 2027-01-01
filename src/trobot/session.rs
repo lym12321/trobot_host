@@ -505,6 +505,11 @@ impl Handle {
         self.session.lock().unwrap().bindings[&self.key].users[&self.user].skipped
     }
 
+    pub fn is_invalidated(&self) -> bool {
+        let session = self.session.lock().unwrap();
+        matches!(session.bindings[&self.key].bound, Some(Err(Error::Invalidated)))
+    }
+
     pub fn take_recorded(&mut self, generation: u32) -> Option<Packet> {
         let mut s = self.session.lock().unwrap();
         let binding = s.bindings.get_mut(&self.key).unwrap();
