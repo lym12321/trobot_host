@@ -20,8 +20,8 @@ def main():
     try:
         with (
             trobot.Board(uid="0034002E3438511535313039") as board,
-            board.receiver(trobot.TX, "drive", DRIVE.size, trobot.LATEST) as drive,
-            board.sender("cmd", CMD.size) as cmd,
+            board.receiver(trobot.TX, "drive", DRIVE, trobot.LATEST) as drive,
+            board.sender("cmd", CMD) as cmd,
         ):
             def publish_drive():
                 while (event := board.poll_event()) is not None:
@@ -30,10 +30,10 @@ def main():
                     if event.kind == trobot.WRITE_FAILED:
                         raise SystemExit(f"cmd request {event.request} failed")
 
-                frame = drive.sample(wait=False)
+                frame = drive.recv(wait=False)
                 if frame is None:
                     return
-                _, *speed = DRIVE.unpack(frame.data)
+                _, *speed = frame
                 msg = JointState()
                 # 模拟板的 sample_us 从启动计时，这里标记 ROS 侧读到样本的时刻。
                 msg.header.stamp = node.get_clock().now().to_msg()
@@ -42,7 +42,7 @@ def main():
                 joints.publish(msg)
 
             def send_cmd(msg):
-                cmd.send(CMD.pack(msg.linear.x, msg.linear.y, msg.angular.z))
+                cmd.send((msg.linear.x, msg.linear.y, msg.angular.z))
 
             node.create_timer(0.01, publish_drive)
             node.create_subscription(Twist, "cmd_vel", send_cmd, 1)

@@ -1,8 +1,9 @@
-"""Linux trobotd 原始字节客户端。"""
+"""Linux trobotd 客户端。通道按字节数或小端 struct.Struct 绑定。"""
 import ctypes as c
 from os import getpid
+from struct import Struct
 from threading import Lock
-from typing import NamedTuple
+from typing import NamedTuple, Union
 from weakref import finalize
 
 TX, RX = 0, 1
@@ -12,7 +13,7 @@ _AGAIN = -1
 
 
 class Sample(NamedTuple):
-    data: bytes
+    data: Union[bytes, tuple]
     generation: int
     host_mono_ns: int
     skipped: int
@@ -60,10 +61,15 @@ def _text(name):
     return name.encode("ascii")
 
 
-def _size(size):
+def _layout(size):
+    layout = size if isinstance(size, Struct) else None
+    if layout is not None:
+        if not layout.format.startswith("<"):
+            raise ValueError("expected a little-endian struct format starting with '<'")
+        size = layout.size
     if not isinstance(size, int) or not 1 <= size <= 65535:
         raise ValueError("expected a positive 16-bit channel size")
-    return size
+    return size, layout
 
 
 def _close(pid, close, ptr):
@@ -110,9 +116,10 @@ class _Handle:
 
 
 class Receiver(_Handle):
-    def __init__(self, ptr, size):
+    def __init__(self, ptr, size, layout):
         super().__init__(ptr, _lib.trobot_receiver_close)
         self._size = size
+        self._layout = layout
 
     def sample(self, *, wait=True):
         data = c.create_string_buffer(self._size)
@@ -121,13 +128,24 @@ class Receiver(_Handle):
         if status == _AGAIN:
             return None
         _check(status)
-        return Sample(data.raw, info.generation, info.host_mono_ns, info.skipped)
+        payload = data.raw if self._layout is None else self._layout.unpack(data)
+        return Sample(payload, info.generation, info.host_mono_ns, info.skipped)
+
+    def recv(self, *, wait=True):
+        frame = self.sample(wait=wait)
+        return None if frame is None else frame.data
 
 
 class Sender(_Handle):
+    def __init__(self, ptr, layout):
+        super().__init__(ptr, _lib.trobot_sender_close)
+        self._layout = layout
+
     def send(self, data):
         """返回 trobotd 入队请求号。关闭最后一个 Writer 会撤销尚未提交的指令。"""
-        if not isinstance(data, bytes):
+        if self._layout is not None:
+            data = self._layout.pack(*data)
+        elif not isinstance(data, bytes):
             data = memoryview(data).tobytes()
         request = c.c_uint32()
         _check(self._call(_lib.trobot_send, data, len(data), c.byref(request)))
@@ -148,14 +166,16 @@ class Board(_Handle):
     def receiver(self, direction, name, size, mode=QUEUE):
         if direction not in (TX, RX) or mode not in (QUEUE, LATEST):
             raise ValueError("invalid direction or mode")
+        size, layout = _layout(size)
         ptr = _handle()
-        _check(self._call(_lib.trobot_receiver_open, direction, _text(name), _size(size), mode, c.byref(ptr)))
-        return Receiver(ptr, size)
+        _check(self._call(_lib.trobot_receiver_open, direction, _text(name), size, mode, c.byref(ptr)))
+        return Receiver(ptr, size, layout)
 
     def sender(self, name, size):
+        size, layout = _layout(size)
         ptr = _handle()
-        _check(self._call(_lib.trobot_sender_open, _text(name), _size(size), c.byref(ptr)))
-        return Sender(ptr, _lib.trobot_sender_close)
+        _check(self._call(_lib.trobot_sender_open, _text(name), size, c.byref(ptr)))
+        return Sender(ptr, layout)
 
     def poll_event(self):
         event = Event()
