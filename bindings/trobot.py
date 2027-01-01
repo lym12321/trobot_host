@@ -1,6 +1,7 @@
 """Linux trobotd 客户端。通道按字节数或小端 struct.Struct 绑定。"""
 import ctypes as c
 from os import getpid
+from pathlib import Path
 from struct import Struct
 from threading import Lock
 from typing import NamedTuple, Union
@@ -27,7 +28,10 @@ class Event(c.Structure):
     _fields_ = [(name, c.c_uint32) for name in ("kind", "generation", "request", "handle")]
 
 
-_lib = c.CDLL("libtrobot.so")
+if "__path__" in globals():
+    _lib = c.CDLL(str(Path(__file__).with_name("libtrobot.so")))
+else:
+    _lib = c.CDLL("libtrobot.so")
 _handle = c.c_void_p
 _out = c.POINTER(_handle)
 _lib.trobot_error_string.argtypes = [c.c_int]

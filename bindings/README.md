@@ -4,11 +4,12 @@
 
 ## Python
 
-在主机仓库根目录运行下列命令，打印三帧时间戳和轮速 `(1.0, 2.0, 3.0, 4.0)`。
+在主机仓库根目录运行一次 `./install.sh`，随后可以从任意目录 `import trobot`。[安装与卸载](../README.md#linux-安装与卸载)使用同一个 Python 环境。
+
+启动模拟板与 `trobotd` 后，运行下例打印三帧时间戳和轮速 `(1.0, 2.0, 3.0, 4.0)`。
 
 ```sh
-cargo build --offline --locked --release --manifest-path bindings/Cargo.toml --target-dir target
-PYTHONPATH=bindings LD_LIBRARY_PATH=target/release python3 -B - <<'PY'
+python3 - <<'PY'
 import struct
 import trobot
 
@@ -21,6 +22,13 @@ PY
 ```
 
 也可用 `trobot.Board(uid="0034002E3438511535313039")`，传入设备列表显示的完整 UID。[Python 绑定](trobot.py) 接受以 `<` 开头的小端 `struct.Struct`，收发的值是元组。传入字节数时按原始字节收发，读回独立的 `bytes`。只取数据用 `recv()`，需要时间戳等信息用 `sample()`。两者都支持 `wait=False`，暂无数据返回 `None`。示例见 [ROS 2 适配节点](../examples/ros2/bridge.py)。
+
+调试源码时，在仓库根目录构建动态库，临时指定模块和库的搜索路径。
+
+```sh
+cargo build --offline --locked --release --manifest-path bindings/Cargo.toml --target-dir target
+PYTHONPATH=bindings LD_LIBRARY_PATH=target/release python3 -B -c 'import trobot; print(trobot.__file__)'
+```
 
 ### 写入和观察
 
@@ -82,6 +90,7 @@ int main() {
 ```
 
 ```sh
+cargo build --offline --locked --release --manifest-path bindings/Cargo.toml --target-dir target
 g++ -std=c++20 -Ibindings drive.cc -Ltarget/release -ltrobot -o drive
 LD_LIBRARY_PATH=target/release ./drive
 ```

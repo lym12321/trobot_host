@@ -159,14 +159,34 @@ sudo ./udev/install.sh
 
 用普通账号运行 `trobot --usb list`，由 `trobotd` 管理时运行 `trobot list`。看到板名和 UID 即可。
 
-## 安装用户服务
+## Linux 安装与卸载
 
-Linux 上由同一用户运行 `trobotd` 和客户端。`trobotd` 依赖 `libusb-1.0.so.0` 和 `libudev.so.1`。服务和前台调试共用一个可执行文件，同一个运行目录只允许一个实例。服务用户需要对[目标 USB 设备](#linux-usb-权限)和串口有读写权限。安装 [systemd 用户单元](systemd/trobotd.service) 时，在主机仓库根目录执行下面的命令。
+在上位机仓库根目录用普通账号运行 [install.sh](install.sh)。需要 Cargo 和 Python 3。安装后可以在任意目录使用 `trobot`、`trobotd` 和 [Python SDK](bindings/README.md#python)。
 
 ```sh
-cargo build --release --locked --bins
-install -Dm755 target/release/trobotd ~/.local/bin/trobotd
-install -Dm755 target/release/trobot ~/.local/bin/trobot
+./install.sh
+python3 -c 'import trobot; print(trobot.__file__)'
+```
+
+脚本通过 Cargo 将两个程序安装到 `~/.local/bin`。若设置了 `CARGO_INSTALL_ROOT`，则使用 `$CARGO_INSTALL_ROOT/bin`。请将对应目录加入 `PATH`。下方的 systemd 单元使用默认路径。
+
+Python 模块和 `libtrobot.so` 一起装到当前 `python3` 的用户包目录。若已激活虚拟环境，SDK 装入该环境。
+
+若曾按旧版说明手动复制程序到 `~/.local/bin`，首次安装可能提示 `binary ... already exists`。确认同名文件都是旧版 TRobot 程序后，先运行一次 `cargo install --locked --path . --root ~/.local --force`，再运行脚本。
+
+更新时重新运行 `./install.sh`。已启动的用户服务用 `systemctl --user restart trobotd` 切换到新版本。
+
+卸载前若启用了下方的用户服务，先执行 `systemctl --user disable --now trobotd`，删除 `~/.config/systemd/user/trobotd.service`，再执行 `systemctl --user daemon-reload`。在安装时的环境里运行 [uninstall.sh](uninstall.sh) 卸载两个程序和 Python SDK。
+
+```sh
+./uninstall.sh
+```
+
+## 安装用户服务
+
+[安装上位机](#linux-安装与卸载)后，用同一用户运行 `trobotd` 和客户端。`trobotd` 依赖 `libusb-1.0.so.0` 和 `libudev.so.1`。服务和前台调试共用一个可执行文件，同一个运行目录只允许一个实例。服务用户需要对[目标 USB 设备](#linux-usb-权限)和串口有读写权限。在仓库根目录安装 [systemd 用户单元](systemd/trobotd.service)。
+
+```sh
 install -Dm644 systemd/trobotd.service ~/.config/systemd/user/trobotd.service
 systemctl --user daemon-reload
 systemctl --user enable --now trobotd
@@ -238,12 +258,11 @@ cargo run -- send chassis/cmd --raw 0000803f00000000000000bf
 
 在 ROS 2 Jazzy 上运行两个 Python 节点。控制节点收到四轮速度 `[1, 2, 3, 4]` 后发一条速度指令，模拟板终端会打印 `vx=1 vy=0 rotate=-0.5`。
 
-先按 [Linux 多进程共享](#linux-多进程共享) 启动 PTY 模拟板和 `trobotd`。在上位机仓库根目录打开一个终端，构建 SDK 并启动[适配节点](examples/ros2/bridge.py)。
+先为 ROS 2 使用的 Python [安装 SDK](#linux-安装与卸载)，再按 [Linux 多进程共享](#linux-多进程共享) 启动 PTY 模拟板和 `trobotd`。在上位机仓库根目录打开一个终端，启动[适配节点](examples/ros2/bridge.py)。
 
 ```sh
 source /opt/ros/jazzy/setup.bash
-cargo build --release --locked --manifest-path bindings/Cargo.toml --target-dir target
-PYTHONPATH="$PWD/bindings:${PYTHONPATH}" LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH}" python3 examples/ros2/bridge.py
+python3 examples/ros2/bridge.py
 ```
 
 看到 `chassis ready` 后，在另一个终端运行[控制节点](examples/ros2/control.py)。
