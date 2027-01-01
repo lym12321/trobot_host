@@ -135,16 +135,17 @@ cmd seq=1 ms=6 vx=1 vy=0 rotate=-0.5
 
 ## Linux USB 权限
 
-`trobot --usb list` 或 `trobotd` 报 `libusb open: -3` 时，当前用户缺少 USB 设备节点的读写权限。在使用 `plugdev` 组的系统上，从仓库根目录安装[新旧固件的 Bulk 权限规则](udev/99-trobot.rules)。
+首次使用 USB Bulk 或遇到 `libusb open: -3` 时，用运行 `trobotd` 或直连工具的账号，在仓库根目录执行一次。
 
 ```sh
-sudo install -Dm644 udev/99-trobot.rules /etc/udev/rules.d/99-trobot.rules
-sudo udevadm control --reload
+sudo ./udev/install.sh
 ```
 
-用 `id -nG` 检查运行驱动的账号。若缺少 `plugdev`，执行 `sudo usermod -aG plugdev "$USER"` 后重新登录。若用户服务启用了 linger，新增组后可通过重启主机让服务获得新组权限。
+[安装脚本](udev/install.sh)会安装并重载[权限规则](udev/99-trobot.rules)，对已连接的新旧 TRobot 板立即应用。可以在接板前安装，也可以重复运行。
 
-重新插拔板子。直连时运行 `trobot --usb list`，由 `trobotd` 管理时运行 `trobot list`。普通用户能看到板名和 UID 即可。
+脚本按需创建 `plugdev` 组，并将调用 `sudo` 的账号加入该组。首次加入后按提示重新登录。启用 linger 的用户服务可通过重启主机获得新组权限。
+
+用普通账号运行 `trobot --usb list`，由 `trobotd` 管理时运行 `trobot list`。看到板名和 UID 即可。
 
 ## 安装用户服务
 

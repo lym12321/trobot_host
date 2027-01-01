@@ -250,7 +250,7 @@ impl Port {
             let bus = unsafe { libusb_get_bus_number(dev) };
             let addr = unsafe { libusb_get_device_address(dev) };
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
-                "libusb open: {status} (access denied to /dev/bus/usb/{bus:03}/{addr:03}, check udev permissions)"
+                "libusb open: {status} (access denied to /dev/bus/usb/{bus:03}/{addr:03}, run sudo ./udev/install.sh in trobot_host)"
             )));
         }
         check("open", status)?;
