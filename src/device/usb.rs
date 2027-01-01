@@ -187,6 +187,11 @@ pub struct Port {
     pipes: Pipes,
 }
 
+// libusb 允许同一设备并发同步传输。端点配置只读，收发各用独立缓冲区，
+// 引用存活期间 Drop 无法释放接口或关闭上下文。
+#[cfg(target_os = "linux")]
+unsafe impl Sync for Port {}
+
 impl Port {
     pub fn open() -> io::Result<Self> {
         Self::find(None)
@@ -252,7 +257,7 @@ impl Port {
         Ok(port)
     }
 
-    pub fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
         let mut actual = 0;
         // Bulk OUT 仅读取调用方的缓冲区，返回时传输已完成或取消。
         check("bulk OUT", unsafe {
@@ -267,7 +272,7 @@ impl Port {
     }
 
     /// 超时也可能带回部分数据。空完成（包括 ZLP）只结束本次传输。
-    pub fn receive(&mut self, buf: &mut [u8; 4096], timeout_ms: u32) -> io::Result<usize> {
+    pub fn receive(&self, buf: &mut [u8; 4096], timeout_ms: u32) -> io::Result<usize> {
         const TIMEOUT: c_int = -7;
         let mut actual = 0;
         let rc = unsafe {
