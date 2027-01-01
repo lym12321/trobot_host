@@ -1,0 +1,2 @@
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0304", ATTR{idProduct}=="2333", ATTR{manufacturer}=="RoboMaster 304", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0483", ATTR{idProduct}=="5741", ATTR{manufacturer}=="trobot", GROUP="plugdev", MODE="0660"

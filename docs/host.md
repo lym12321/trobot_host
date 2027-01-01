@@ -12,9 +12,9 @@ Linux 上一个用户会话启动一个 Rust daemon，可同时接入多个 USB 
 | trobot | Rust SDK，连接、句柄生命周期、原始字节和类型化访问 |
 | cli、recorder | 正常客户端。Recorder 进程退出不影响设备和控制程序 |
 
-Linux [自动挂载](../src/bin/trobotd/mount.rs) 每秒从 sysfs 检查 USB 接口，限定 VID/PID 为 `0483:5741` 且接口名为 `trobot bridge`。Bulk 用总线号、设备地址和接口号定位，libusb 再核对设备、接口类型和端点。CDC 只解析已识别的 ACM 控制接口下的 tty，打开前和配置前都核对设备号与接口标识。串口配置和启动参数见[主机用法](../README.md#自动发现和串口配置)。
+Linux [自动挂载](../src/bin/trobotd/mount.rs) 每秒从 sysfs 检查 USB 接口，限定 VID/PID 为 `0304:2333` 或旧固件的 `0483:5741`，且接口名为 `trobot bridge`。Bulk 用总线号、设备地址和接口号定位，libusb 再核对设备、接口类型和端点。CDC 只解析已识别的 ACM 控制接口下的 tty，打开前和配置前都核对设备号与接口标识。串口配置和启动参数见[主机用法](../README.md#自动发现和串口配置)。
 
-Linux 和 Windows 共用 [USB 直连](../src/device/usb.rs)。显式指定 `--usb` 后，扫描 0483:5741 的活动配置，匹配类、子类、协议为 `ff/00/00`、备用设置 0、恰有一对 Bulk IN/OUT 的接口。只独占唯一匹配项。一个 CDC 加 WinUSB 的默认组合对应接口 2、OUT 05、IN 84。
+Linux 和 Windows 共用 [USB 直连](../src/device/usb.rs)。显式指定 `--usb` 后，扫描上述两种 VID/PID 的活动配置，匹配类、子类、协议为 `ff/00/00`、备用设置 0、恰有一对 Bulk IN/OUT 的接口。只独占唯一匹配项。一个 CDC 加 WinUSB 的默认组合对应接口 2、OUT 05、IN 84。
 
 首次打开、重连或失步后，等旧的 Bulk 请求全部完成或取消，清空本地接收缓存。按设备协议 v1 重置该接口，每一步都要检查结果。
 

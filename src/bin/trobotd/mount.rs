@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use trobot_protocol::device::{Baud, discovery::parse_uid, usb::Address};
+use trobot_protocol::device::{Baud, discovery::parse_uid, usb::{self, Address}};
 
 const BRIDGE: &str = "trobot bridge";
 pub const USAGE: &str = "usage: trobotd [--config FILE | (PORT [--baud RATE] | --usb) ...]";
@@ -154,8 +154,9 @@ fn attribute(dir: &Path, key: &str) -> Option<String> {
 
 fn matches_board(interface: &Path) -> bool {
     let Some(board) = interface.parent() else { return false };
-    attribute(board, "idVendor").as_deref() == Some("0483")
-        && attribute(board, "idProduct").as_deref() == Some("5741")
+    let id = |key| u16::from_str_radix(&attribute(board, key)?, 16).ok();
+    let (Some(vendor), Some(product)) = (id("idVendor"), id("idProduct")) else { return false };
+    usb::matches_id(vendor, product)
 }
 
 fn address(interface: &Path) -> Option<Address> {

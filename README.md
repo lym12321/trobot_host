@@ -4,7 +4,7 @@ Linux 和 Windows 可直连 TRobot Bridge。Linux 上还可通过 `trobotd` 让 
 
 ## 调试当前固件
 
-示例固件默认通过 USB Bulk 发布 `test`。Linux 上常驻运行见[安装用户服务](#安装用户服务)。直接调试时先停掉占用接口的服务，只连接一块目标板。Linux 默认编入 USB 支持，Windows 用 `--features usb`，运行环境见[实板直连](#实板直连)。
+示例固件默认通过 USB Bulk 发布 `test`。Linux 上首次连接先检查 [USB 权限](#linux-usb-权限)，常驻运行见[安装用户服务](#安装用户服务)。直接调试时先停掉占用接口的服务，只连接一块目标板。Linux 默认编入 USB 支持，Windows 用 `--features usb`，运行环境见[实板直连](#实板直连)。
 
 ```sh
 cargo run --features usb -- --usb
@@ -65,7 +65,9 @@ cargo run --offline --locked --features usb --example discover -- --usb --schema
 cargo run --offline --locked --features usb --example exchange -- --usb
 ```
 
-`--usb` 从 `0483:5741` 的活动配置里选择唯一的 vendor 接口和双向 Bulk 端点。匹配到多个设备或接口时会报错。每次打开都重置该接口的流，直连调试时由一个进程独占。
+内部开发固件的 USB 标识为 `0304:2333`，厂商名为 `RoboMaster 304`，产品名为 `trobot`。上位机兼容旧固件 `0483:5741`。升级时先更新上位机和 Linux 权限规则，再烧录固件。
+
+`--usb` 从这两种设备的活动配置中选择唯一的 vendor 接口和双向 Bulk 端点。匹配到多个设备或接口时会报错。每次打开都重置该接口的流，直连调试时由一个进程独占。
 
 **UART 或 CDC**　两个示例和 CLI 使用相同的握手流程。需要固定速率时在端口后加 `--baud 2000000` 或 `--baud 115200`。
 
@@ -131,9 +133,22 @@ cmd seq=1 ms=6 vx=1 vy=0 rotate=-0.5
 
 每次握手后首条指令的序号为 1。`ms` 和 `sample_us` 都从模拟板启动时算起，单位分别为毫秒和微秒。
 
+## Linux USB 权限
+
+`trobot --usb list` 或 `trobotd` 报 `libusb open: -3` 时，当前用户缺少 USB 设备节点的读写权限。在使用 `plugdev` 组的系统上，从仓库根目录安装[新旧固件的 Bulk 权限规则](udev/99-trobot.rules)。
+
+```sh
+sudo install -Dm644 udev/99-trobot.rules /etc/udev/rules.d/99-trobot.rules
+sudo udevadm control --reload
+```
+
+用 `id -nG` 检查运行驱动的账号。若缺少 `plugdev`，执行 `sudo usermod -aG plugdev "$USER"` 后重新登录。若用户服务启用了 linger，新增组后可通过重启主机让服务获得新组权限。
+
+重新插拔板子。直连时运行 `trobot --usb list`，由 `trobotd` 管理时运行 `trobot list`。普通用户能看到板名和 UID 即可。
+
 ## 安装用户服务
 
-Linux 上由同一用户运行 `trobotd` 和客户端。服务和前台调试共用一个可执行文件，同一个运行目录只允许一个实例。服务用户需要对目标 USB 设备和串口有读写权限。安装 [systemd 用户单元](systemd/trobotd.service) 时，在主机仓库根目录执行下面的命令。
+Linux 上由同一用户运行 `trobotd` 和客户端。服务和前台调试共用一个可执行文件，同一个运行目录只允许一个实例。服务用户需要对[目标 USB 设备](#linux-usb-权限)和串口有读写权限。安装 [systemd 用户单元](systemd/trobotd.service) 时，在主机仓库根目录执行下面的命令。
 
 ```sh
 cargo build --release --locked --bins
@@ -149,7 +164,7 @@ systemctl --user enable --now trobotd
 
 ### 自动发现和串口配置
 
-无参数启动时可先启动服务再插板。每秒检查一次 USB 接口，按 `0483:5741`、接口名 `trobot bridge` 和接口类型自动接入多块 Bulk 和 CDC 板。普通串口只打开显式指定的路径。旧固件的 CDC 和 UART 一样按路径配置。
+无参数启动时可先启动服务再插板。每秒检查一次 USB 接口，按[支持的 VID/PID](#实板直连)、接口名 `trobot bridge` 和接口类型自动接入多块 Bulk 和 CDC 板。普通串口只打开显式指定的路径。缺少接口名的旧 CDC 固件按串口路径配置。
 
 可选配置文件为 `$XDG_CONFIG_HOME/trobot/devices.conf`，默认 `~/.config/trobot/devices.conf`。每行依次填写设备绝对路径、波特率和可选的 24 位十六进制 UID。用 `trobot list` 读取实际 UID。建议使用稳定的设备链接。
 

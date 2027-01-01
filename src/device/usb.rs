@@ -5,6 +5,10 @@ use std::ptr::null_mut;
 
 const FRAME: usize = HEADER + USB_LIMIT;
 
+pub fn matches_id(vendor: u16, product: u16) -> bool {
+    matches!((vendor, product), (0x0304, 0x2333) | (0x0483, 0x5741))
+}
+
 pub struct Rx {
     bytes: [u8; FRAME],
     used: usize,
@@ -225,7 +229,7 @@ impl Port {
             let mut desc = std::mem::MaybeUninit::uninit();
             check("device descriptor", unsafe { libusb_get_device_descriptor(dev, desc.as_mut_ptr()) })?;
             let desc = unsafe { desc.assume_init() };
-            if (desc.vendor, desc.product) != (0x0483, 0x5741) {
+            if !matches_id(desc.vendor, desc.product) {
                 continue;
             }
             let mut config = null_mut();
@@ -238,9 +242,18 @@ impl Port {
             }
         }
         let (dev, pipes) = found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
-            "no USB Bridge interface (0483:5741)"))?;
+            "no USB Bridge interface (0304:2333 or 0483:5741)"))?;
         let mut handle = null_mut();
-        check("open", unsafe { libusb_open(dev, &mut handle) })?;
+        let status = unsafe { libusb_open(dev, &mut handle) };
+        #[cfg(target_os = "linux")]
+        if status == -3 {
+            let bus = unsafe { libusb_get_bus_number(dev) };
+            let addr = unsafe { libusb_get_device_address(dev) };
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
+                "libusb open: {status} (access denied to /dev/bus/usb/{bus:03}/{addr:03}, check udev permissions)"
+            )));
+        }
+        check("open", status)?;
         drop(devices);
         let interface = pipes.interface;
         let claim = unsafe { libusb_claim_interface(handle, interface.into()) };
