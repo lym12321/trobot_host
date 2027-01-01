@@ -1,0 +1,394 @@
+use super::{Command, Result, display, listen_for_stop, log::Log, parse_count, running, send};
+use std::future::poll_fn;
+use std::io::{self, Write};
+use std::task::Poll;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use trobot_protocol::device::discovery::parse_uid;
+use trobot_protocol::ipc;
+use trobot_protocol::trobot::{self, Board, Channel, Direction, Event, Field, Mode, RawReceiver, RawSample,
+                              block_on, block_on_until, now_ns};
+
+fn open(target: Option<&str>) -> Result<Board> {
+    let target = target.ok_or("trobotd requires a board name or UID")?;
+    if let Some(uid) = parse_uid(target) {
+        Ok(block_on(trobot::open_uid(&uid))?)
+    } else {
+        Ok(block_on(trobot::open(target))?)
+    }
+}
+
+pub fn run(command: Command<'_>) -> Result<()> {
+    match command {
+        Command::List => {
+            for dev in block_on(trobot::list())? {
+                let status = if dev.online { "online" } else { "offline" };
+                let link = dev.transport.map_or(String::new(), |s| format!("  {s}"));
+                println!("{}  {}  {status}{link}", dev.name, display::uid(&dev.uid));
+            }
+        }
+        Command::Channels { board, schema } => {
+            let board = open(board)?;
+            for dir in [Direction::Tx, Direction::Rx] {
+                for ch in block_on(board.channels(dir))? {
+                    display::channel(dir, &ch);
+                    if schema {
+                        display::schema(&block_on(board.schema(dir, &ch))?);
+                    }
+                }
+            }
+        }
+        Command::Stats(target) => println!("{:?}", block_on(open(target)?.stats())?),
+        Command::Bench { board, name, duration } => super::bench::shared(open(board)?, name, duration)?,
+        Command::Bandwidth { .. } => return Err("bench requires a direct connection, or use bench BOARD/CHANNEL".into()),
+        Command::Send { board, name, args } => {
+            let board = open(board)?;
+            let state = board.state()?;
+            let ch = match block_on(board.channel(Direction::Rx, name)) {
+                Err(trobot::Error::Status(ipc::NOT_FOUND)) => return Err(format!("no RX channel {name}").into()),
+                result => result?,
+            };
+            let payload = send::encode(&ch, args, || Ok(block_on(board.schema(Direction::Rx, &ch))?))?;
+            let mut writer = match block_on(board.raw_sender(name, payload.len())) {
+                Err(trobot::Error::Status(ipc::BUSY)) => return Err(format!("{name}: writer busy").into()),
+                result => result?,
+            };
+            if board.state()? != state {
+                return Err(trobot::Error::Offline.into());
+            }
+            let request = block_on(writer.send(&payload))?;
+            // 关闭 Writer 会撤销排队指令。等到 daemon 收到统计请求时已入队的指令全部离队。
+            let stats = block_on(board.stats_after(u64::MAX))
+                .map_err(|e| format!("write {request} unconfirmed: {e}"))?;
+            block_on(writer.close())?;
+            if stats.write_failed != 0 || board.state()? != state {
+                return Err(format!("write {request} failed or session changed").into());
+            }
+            println!("{name}  {} B  submitted request={request}", payload.len());
+        }
+        Command::Watch { board, name, dir, raw, count } => {
+            stream(open(board)?, &[(dir, name)], raw, count, None)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn record(target: &str, args: &[&str]) -> Result<()> {
+    let mut names = Vec::new();
+    let mut all = false;
+    let mut count = None;
+    let mut path = None;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--all" if !all => all = true,
+            "--count" if count.is_none() => count = Some(parse_count(args.next())?),
+            "--output" if path.is_none() => path = Some(args.next().ok_or("expected output path")?),
+            _ => {
+                let channel = match arg.split_once(':') {
+                    Some(("tx", name)) => (Direction::Tx, name),
+                    Some(("rx", name)) => (Direction::Rx, name),
+                    _ => return Err(format!("expected tx:NAME or rx:NAME, got {arg}").into()),
+                };
+                if names.contains(&channel) {
+                    return Err(format!("duplicate channel {arg}").into());
+                }
+                names.push(channel);
+            }
+        }
+    }
+    if all != names.is_empty() {
+        return Err("select --all or one or more tx:NAME / rx:NAME".into());
+    }
+    let board = open(Some(target))?;
+    for &(dir, name) in &names {
+        block_on(board.channel(dir, name))?;
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let default = format!("{target}-{stamp}.trlog");
+    let path = path.unwrap_or(&default);
+    let log = Log::create(path)?;
+    eprintln!("recording {} to {path}", display::uid(&board.uid()));
+    stream(board, &names, false, count, Some(log))
+}
+
+struct Track {
+    dir: Direction,
+    ch: Channel,
+    fields: Vec<Field>,
+    rx: RawReceiver,
+    last_rx: u64,
+}
+
+fn bind_rx(board: &Board, ch: &Channel, log: &mut Log) -> Result<RawReceiver> {
+    let size = usize::from(ch.size);
+    if log.rx_failures {
+        match block_on(board.record_rx(&ch.name, size)) {
+            Ok(rx) => return Ok(rx),
+            Err(trobot::Error::Status(ipc::INVALID)) => {
+                eprintln!("trobotd lacks RX failure reporting, recording queued writes only");
+                log.entry(format_args!("event {} rx_failures_unavailable", now_ns()), &[])?;
+                log.rx_failures = false;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(block_on(board.raw_receiver(Direction::Rx, &ch.name, size, Mode::Queue))?)
+}
+
+fn catalog(
+    board: &Board, names: &[(Direction, &str)], raw: bool, log: &mut Option<Log>, tracks: &mut Vec<Track>,
+) -> Result<u32> {
+    let state = board.state()?;
+    let generation = state.generation;
+    let mut current = 0;
+    if let Some(log) = log {
+        let dev = block_on(trobot::list())?.into_iter().find(|d| d.uid == board.uid() && d.online)
+            .ok_or(trobot::Error::Offline)?;
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let uid = display::uid(&board.uid());
+        log.entry(format_args!("session {generation} {uid} {} {} {wall}", dev.name, now_ns()), &[])?;
+    }
+    for dir in [Direction::Tx, Direction::Rx] {
+        let entries = if log.is_some() {
+            block_on(board.channels(dir))?
+        } else if dir == names[0].0 {
+            vec![block_on(board.channel(dir, names[0].1))?]
+        } else {
+            continue;
+        };
+        for ch in entries {
+            let selected = names.is_empty() || names.contains(&(dir, &ch.name));
+            let fields = if let Some(log) = log {
+                log.entry(format_args!("channel {dir:?} {} {} {} {selected}", ch.id, ch.name, ch.size), &[])?;
+                let mut bodies = Vec::new();
+                match block_on(board.read_schema(dir, &ch, |body| bodies.push(body))) {
+                    Ok(_) => {
+                        for body in bodies {
+                            log.entry(format_args!("schema"), &body)?;
+                        }
+                    }
+                    Err(trobot::Error::Protocol | trobot::Error::Status(ipc::IO)) => {
+                        log.entry(format_args!("schema_error {dir:?} {}", ch.name), &[])?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                Vec::new()
+            } else if raw {
+                Vec::new()
+            } else {
+                block_on(board.schema(dir, &ch))?
+            };
+            if !selected {
+                continue;
+            }
+            // 原地更新目录，后续查询掉线时仍能取完已绑定通道的录制样本。
+            let old = tracks.iter().position(|t| t.dir == dir && t.ch.name == ch.name && t.ch.size == ch.size);
+            let index = if let Some(i) = old {
+                tracks[i].ch = ch;
+                tracks[i].fields = fields;
+                tracks[i].last_rx = 0;
+                i
+            } else {
+                let rx = if dir == Direction::Rx && let Some(log) = log {
+                    bind_rx(board, &ch, log)?
+                } else {
+                    block_on(board.raw_receiver(dir, &ch.name, usize::from(ch.size), Mode::Queue))?
+                };
+                tracks.push(Track { dir, ch, fields, rx, last_rx: 0 });
+                tracks.len() - 1
+            };
+            tracks.swap(current, index);
+            current += 1;
+        }
+    }
+    if board.state()? != state {
+        return Err(trobot::Error::Offline.into());
+    }
+    if !names.is_empty() && current != names.len() {
+        return Err("selected channel disappeared".into());
+    }
+    if current == 0 {
+        return Err("board has no channels".into());
+    }
+    tracks.truncate(current);
+    Ok(generation)
+}
+
+enum Update {
+    Event(Event),
+    Sample(usize, RawSample),
+    Invalidated(usize),
+}
+
+fn next(board: &mut Board, tracks: &mut [Track], start: usize, deadline: Instant) -> Result<Option<Update>> {
+    let wait = poll_fn(|cx| {
+        if let Poll::Ready(event) = board.poll_event(cx) {
+            return Poll::Ready(event.map(Update::Event));
+        }
+        for offset in 0..tracks.len() {
+            let i = (start + offset) % tracks.len();
+            if let Poll::Ready(sample) = tracks[i].rx.poll_sample(cx) {
+                return Poll::Ready(sample.map(|sample| match sample {
+                    Some(sample) => Update::Sample(i, sample),
+                    None => Update::Invalidated(i),
+                }));
+            }
+        }
+        Poll::Pending
+    });
+    Ok(block_on_until(wait, deadline).transpose()?)
+}
+
+fn counters(board: &Board, log: &mut Log, tracks: &[Track], through: u64) -> Result<bool> {
+    let skipped: u64 = tracks.iter().map(|track| track.rx.skipped()).sum();
+    match block_on(board.stats_after(through)) {
+        Ok(stats) => {
+            let d = stats.device;
+            log.entry(format_args!(
+                "stats {} skipped={skipped} tx_accepted={} tx_bytes={} tx_rejected={} tx_overwritten={} \
+                 rx_accepted={} rx_bytes={} rx_invalid={} sessions={} queue_drop={} latest_overwrite={} write_failed={}",
+                now_ns(), d.tx_accepted, d.tx_bytes, d.tx_rejected, d.tx_overwritten,
+                d.rx_accepted, d.rx_bytes, d.rx_invalid, d.sessions, stats.queue_drop,
+                stats.latest_overwrite, stats.write_failed,
+            ), &[])?;
+        }
+        Err(trobot::Error::Offline) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(true)
+}
+
+fn record_sample(log: &mut Log, track: &mut Track, sample: RawSample) -> Result<()> {
+    let stage = match track.dir {
+        Direction::Tx => "TX received",
+        Direction::Rx => {
+            track.last_rx = sample.host_mono_ns;
+            "RX queued"
+        }
+    };
+    log.entry(format_args!("{stage} {} {} {}", sample.generation, sample.host_mono_ns, track.ch.name),
+              &sample.data)?;
+    Ok(())
+}
+
+fn record_failures(board: &Board, log: &mut Log, generation: u32, tracks: &[Track], stopping: bool) -> Result<()> {
+    for f in board.take_rx_failures(generation) {
+        if stopping && !tracks.iter().any(|t| t.ch.name == f.name && t.last_rx >= f.queued_ns) {
+            continue;
+        }
+        log.entry(format_args!("event {} write_failed {} {} {} {} {}",
+                              f.failed_ns, f.generation, f.request, f.writer, f.name, f.queued_ns), &[])?;
+    }
+    Ok(())
+}
+
+fn record_state(log: &mut Log, state: trobot::State) -> Result<()> {
+    log.entry(format_args!("event {} state {} {}", now_ns(), state.generation, state.online), &[])?;
+    Ok(())
+}
+
+fn stream(
+    mut board: Board, names: &[(Direction, &str)], raw: bool, count: Option<usize>, mut log: Option<Log>,
+) -> Result<()> {
+    listen_for_stop()?;
+    let mut tracks = Vec::new();
+    let mut generation = None;
+    let mut reload = true;
+    let mut seen = 0;
+    let mut start = 0;
+    let mut line = String::new();
+    let mut stdout = io::stdout().lock();
+    let mut stats_at = Instant::now();
+    while running(count, seen) {
+        if reload {
+            reload = false;
+            generation = match catalog(&board, names, raw, &mut log, &mut tracks) {
+                Ok(id) => Some(id),
+                Err(e) if e.downcast_ref() == Some(&trobot::Error::Offline) => None,
+                Err(e) => return Err(e),
+            };
+            stats_at = Instant::now();
+        }
+        if let Some(log) = &mut log && generation.is_some() && Instant::now() >= stats_at {
+            if board.state()?.online {
+                counters(&board, log, &tracks, 0)?;
+            }
+            stats_at = Instant::now() + Duration::from_secs(1);
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        // 重连先使旧句柄失效，再通知上线。目录就绪前只等事件。
+        let active = if generation.is_some() { tracks.as_mut_slice() } else { &mut [] };
+        match next(&mut board, active, start, deadline)? {
+            None => continue,
+            Some(Update::Event(event)) => {
+                eprintln!("{event:?}");
+                let Event::State(state) = event else { continue };
+                if let Some(log) = &mut log {
+                    if !state.online {
+                        let old = state.generation.checked_sub(1).ok_or(trobot::Error::Protocol)?;
+                        // 事件优先于数据被轮询，先写完同代的 RX，再记失败与离线。
+                        for track in tracks.iter_mut().filter(|t| t.dir == Direction::Rx) {
+                            while running(count, seen) {
+                                let Some(sample) = track.rx.take_recorded(old) else { break };
+                                record_sample(log, track, sample)?;
+                                seen += 1;
+                            }
+                        }
+                        record_failures(&board, log, old, &tracks, !running(count, seen))?;
+                    }
+                    record_state(log, state)?;
+                }
+                generation = None;
+                reload = state.online && state == board.state()?;
+            }
+            Some(Update::Invalidated(i)) => {
+                let state = board.state()?;
+                if state.online && Some(state.generation) == generation {
+                    return Err(format!("{} invalidated", tracks[i].ch.name).into());
+                }
+            }
+            Some(Update::Sample(i, sample)) => {
+                start = i + 1;
+                if Some(sample.generation) != generation {
+                    eprintln!("dropped sample during generation change");
+                    if let Some(log) = &mut log {
+                        log.entry(format_args!("event {} dropped {} {}", now_ns(), sample.generation, tracks[i].ch.name), &[])?;
+                    }
+                    continue;
+                }
+                let track = &mut tracks[i];
+                if let Some(log) = &mut log {
+                    record_sample(log, track, sample)?;
+                } else {
+                    display::payload(&mut line, &track.fields, &sample.data);
+                    writeln!(stdout, "{} {} {line}", track.ch.name, sample.host_mono_ns)?;
+                }
+                seen += 1;
+            }
+        }
+    }
+    if let Some(log) = &mut log {
+        if let Some(id) = generation {
+            let through = if log.rx_failures {
+                tracks.iter().map(|t| t.last_rx).max().unwrap_or(0)
+            } else {
+                0
+            };
+            let state = board.state()?;
+            let online = state.online && state.generation == id && counters(&board, log, &tracks, through)?;
+            record_failures(&board, log, id, &tracks, true)?;
+            // 离线时 STATS 可能先返回 OFFLINE，随后才收到同一轮的 STATE。
+            if through != 0 && !online {
+                let Event::State(state) = block_on(board.event())? else {
+                    return Err(trobot::Error::Protocol.into());
+                };
+                record_state(log, state)?;
+            }
+        }
+        log.entry(format_args!("end {seen}"), &[])?;
+    }
+    for track in tracks {
+        block_on(track.rx.close())?;
+    }
+    Ok(())
+}

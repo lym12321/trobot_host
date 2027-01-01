@@ -1,0 +1,9 @@
+[package]
+name = "trobot-protocol"
+version = "0.1.0"
+edition = "2024"
+default-run = "trobot"
+publish = false
+
+[features]
+usb = []

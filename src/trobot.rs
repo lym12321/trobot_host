@@ -1,0 +1,403 @@
+//! Linux 客户端。每次 open 建立一条连接，通道和请求共用该连接。
+mod runtime;
+mod session;
+
+use crate::device::discovery::{Fields, Progress, Stats as DeviceStats};
+use crate::ipc::{self, Operation as Op};
+use session::{Handle, Reply, Role, Session, Shared};
+use std::future::poll_fn;
+use std::marker::PhantomData;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+pub use crate::device::discovery::{Channel, Direction, Field, FieldType};
+pub use crate::ipc::Mode;
+pub use runtime::{block_on, block_on_until};
+
+/// 与 daemon 样本时间戳使用同一个 CLOCK_MONOTONIC。
+pub fn now_ns() -> u64 {
+    use std::ffi::{c_int, c_long};
+    const CLOCK_MONOTONIC: c_int = 1;
+    unsafe extern "C" {
+        fn clock_gettime(id: c_int, time: *mut [c_long; 2]) -> c_int;
+    }
+    let mut time = [0; 2];
+    // Linux timespec 按秒、纳秒各存一个 long。
+    let rc = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) };
+    assert_eq!(rc, 0);
+    time[0] as u64 * 1_000_000_000 + time[1] as u64
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Io(std::io::ErrorKind),
+    Status(u16),
+    Protocol,
+    Size { expected: usize, actual: usize },
+    Offline,
+    Invalidated,
+    Disconnected,
+    Limit,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Offline => f.write_str("device offline"),
+            Self::Disconnected => f.write_str("trobotd disconnected"),
+            Self::Status(ipc::AMBIGUOUS) => {
+                f.write_str("ambiguous board name, use the UID from trobot list")
+            }
+            Self::Status(status) => write!(f, "trobotd status {status}"),
+            Self::Io(kind) => write!(f, "{kind}"),
+            _ => write!(f, "{self:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Debug)]
+pub struct Device {
+    pub uid: [u8; 12],
+    pub name: String,
+    pub online: bool,
+    pub transport: Option<&'static str>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    pub generation: u32,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    State(State),
+    WriteFailed { generation: u32, request: u32, handle: u32 },
+}
+
+/// 录制连接观察到的写失败。用 generation 和 queued_ns 对应原始 RX 样本。
+#[derive(Debug)]
+pub struct RxFailure {
+    pub generation: u32,
+    pub name: String,
+    pub queued_ns: u64,
+    pub failed_ns: u64,
+    pub request: u32,
+    pub writer: u32,
+}
+
+#[derive(Debug)]
+pub struct Stats {
+    pub device: DeviceStats,
+    pub queue_drop: u64,
+    pub latest_overwrite: u64,
+    pub write_failed: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Sample<T> {
+    pub generation: u32,
+    pub host_mono_ns: u64,
+    pub data: T,
+}
+
+/// 精确的线格式字节数。多字节字段按小端读写，编解码在调用者所在任务执行。
+pub trait Wire: Sized {
+    const SIZE: usize;
+    fn encode(&self, dst: &mut [u8]);
+    fn decode(src: &[u8]) -> Result<Self>;
+}
+
+impl<const N: usize> Wire for [u8; N] {
+    const SIZE: usize = N;
+
+    fn encode(&self, dst: &mut [u8]) {
+        dst.copy_from_slice(self);
+    }
+
+    fn decode(src: &[u8]) -> Result<Self> {
+        src.try_into().map_err(|_| Error::Size { expected: N, actual: src.len() })
+    }
+}
+
+pub struct Board {
+    session: Shared,
+    uid: [u8; 12],
+}
+
+pub async fn list() -> Result<Vec<Device>> {
+    let session = Session::connect()?;
+    let reply = match Session::call(&session, Op::ListTransports).await {
+        Err(Error::Status(ipc::INVALID)) => Session::call(&session, Op::List).await?,
+        result => result?,
+    };
+    match reply {
+        Reply::Devices(devices) => Ok(devices),
+        _ => Err(Error::Protocol),
+    }
+}
+
+pub async fn open(name: &str) -> Result<Board> {
+    Board::open(Op::OpenName(name)).await
+}
+
+pub async fn open_uid(uid: &[u8; 12]) -> Result<Board> {
+    Board::open(Op::OpenUid(uid)).await
+}
+
+impl Board {
+    async fn open(op: Op<'_>) -> Result<Self> {
+        let session = Session::connect()?;
+        let Reply::Opened(uid) = Session::call(&session, op).await? else {
+            return Err(Error::Protocol);
+        };
+        if matches!(op, Op::OpenUid(expected) if *expected != uid) {
+            return Err(Error::Protocol);
+        }
+        Ok(Self { session, uid })
+    }
+
+    pub fn uid(&self) -> [u8; 12] {
+        self.uid
+    }
+
+    pub fn state(&self) -> Result<State> {
+        self.session.lock().unwrap().state()
+    }
+
+    pub fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event>> {
+        self.session.lock().unwrap().poll_event(cx)
+    }
+
+    pub async fn event(&mut self) -> Result<Event> {
+        poll_fn(|cx| self.poll_event(cx)).await
+    }
+
+    pub async fn channel(&self, dir: Direction, name: &str) -> Result<Channel> {
+        let reply = Session::call(&self.session, Op::Channel { dir, name }).await?;
+        match reply {
+            Reply::Channel { generation, id, size } if self.state()?.generation == generation => {
+                Ok(Channel { id, name: name.into(), size })
+            }
+            Reply::Channel { .. } => Err(Error::Offline),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    pub async fn channels(&self, dir: Direction) -> Result<Vec<Channel>> {
+        let state = self.state()?;
+        let mut channels = Vec::new();
+        for id in 1..=u16::MAX {
+            match Session::call(&self.session, Op::Catalog { dir, id }).await {
+                Ok(Reply::Entry(d, ch)) if d == dir && ch.id == id => channels.push(ch),
+                Err(Error::Status(ipc::NOT_FOUND)) => break,
+                Err(error) => return Err(error),
+                _ => return Err(Error::Protocol),
+            }
+        }
+        if self.state()? != state {
+            return Err(Error::Offline);
+        }
+        Ok(channels)
+    }
+
+    /// 传入本轮目录中的通道。设备省略描述时返回空表。
+    pub async fn schema(&self, dir: Direction, ch: &Channel) -> Result<Vec<Field>> {
+        self.read_schema(dir, ch, |_| {}).await
+    }
+
+    /// 记录器按查询顺序保存原始 SCHEMA 响应体，仅在整张表校验通过后使用。
+    pub async fn read_schema(
+        &self, dir: Direction, ch: &Channel, mut on_field: impl FnMut(Vec<u8>),
+    ) -> Result<Vec<Field>> {
+        let state = self.state()?;
+        let mut table = Fields::default();
+        for index in 0..255 {
+            let op = Op::Schema { dir, name: &ch.name, index };
+            let reply = Session::call(&self.session, op).await;
+            if self.state()? != state {
+                return Err(Error::Offline);
+            }
+            match reply {
+                Ok(Reply::Field(body)) => {
+                    let fields = table.push(dir, ch, &body).map_err(|_| Error::Protocol)?;
+                    on_field(body);
+                    if let Progress::Ready(fields) = fields {
+                        return Ok(fields);
+                    }
+                }
+                Err(Error::Status(ipc::NO_SCHEMA)) if index == 0 => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+                _ => return Err(Error::Protocol),
+            }
+        }
+        Err(Error::Protocol)
+    }
+
+    pub async fn stats(&self) -> Result<Stats> {
+        self.stats_after(0).await
+    }
+
+    /// 等待截至 queued_ns 的写入离开设备队列。离线时先交付失败通知。
+    pub async fn stats_after(&self, queued_ns: u64) -> Result<Stats> {
+        let op = if queued_ns == 0 { Op::Stats } else { Op::StatsAfter(queued_ns) };
+        match Session::call(&self.session, op).await? {
+            Reply::Stats(stats) => Ok(stats),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    pub async fn receiver<T: Wire>(&self, name: &str) -> Result<Receiver<T>> {
+        self.receiver_with(name, Mode::Queue).await
+    }
+
+    pub async fn receiver_with<T: Wire>(&self, name: &str, mode: Mode) -> Result<Receiver<T>> {
+        let raw = self.raw_receiver(Direction::Tx, name, T::SIZE, mode).await?;
+        Ok(Receiver { raw, ty: PhantomData })
+    }
+
+    /// 观察 daemon 已入队的 RX 指令。
+    pub async fn observer<T: Wire>(&self, name: &str, mode: Mode) -> Result<Receiver<T>> {
+        let raw = self.raw_receiver(Direction::Rx, name, T::SIZE, mode).await?;
+        Ok(Receiver { raw, ty: PhantomData })
+    }
+
+    pub async fn sender<T: Wire>(&self, name: &str) -> Result<Sender<T>> {
+        let handle = Handle::bind(&self.session, Role::Writer, name, Mode::Queue, T::SIZE).await?;
+        Ok(Sender { handle, buf: vec![0; T::SIZE], ty: PhantomData })
+    }
+
+    /// 按目录中的长度绑定。Tx 订阅板端数据，Rx 观察 daemon 已入队的写入。
+    pub async fn raw_receiver(
+        &self, dir: Direction, name: &str, size: usize, mode: Mode,
+    ) -> Result<RawReceiver> {
+        let role = match dir {
+            Direction::Tx => Role::Tx,
+            Direction::Rx => Role::Observer,
+        };
+        let handle = Handle::bind(&self.session, role, name, mode, size).await?;
+        Ok(RawReceiver { handle })
+    }
+
+    pub async fn raw_sender(&self, name: &str, size: usize) -> Result<RawSender> {
+        let handle = Handle::bind(&self.session, Role::Writer, name, Mode::Queue, size).await?;
+        Ok(RawSender { handle, size })
+    }
+
+    /// 独立录制 RX 入队样本。断线时保留未读样本，失败通知先于离线事件到达。
+    pub async fn record_rx(&self, name: &str, size: usize) -> Result<RawReceiver> {
+        let handle = Handle::bind(&self.session, Role::Recorder, name, Mode::Queue, size).await?;
+        Ok(RawReceiver { handle })
+    }
+
+    /// 取出截至指定会话的全部录制失败通知。离线事件中的编号属于下一会话。
+    pub fn take_rx_failures(&self, generation: u32) -> Vec<RxFailure> {
+        self.session.lock().unwrap().take_rx_failures(generation)
+    }
+}
+
+pub struct RawReceiver {
+    handle: Handle,
+}
+
+pub type RawSample = Sample<Arc<[u8]>>;
+
+impl RawReceiver {
+    /// 换代前取完此会话已入队的录制样本，保留下一会话的数据。
+    pub fn take_recorded(&mut self, generation: u32) -> Option<RawSample> {
+        self.handle.take_recorded(generation)
+    }
+
+    pub async fn sample(&mut self) -> Result<Option<RawSample>> {
+        poll_fn(|cx| self.poll_sample(cx)).await
+    }
+
+    pub fn poll_sample(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<RawSample>>> {
+        self.handle.poll_sample(cx)
+    }
+
+    /// 本地累计丢弃或覆盖的样本数，含离线时清空的未读样本。
+    pub fn skipped(&self) -> u64 {
+        self.handle.skipped()
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.handle.close().await
+    }
+}
+
+pub struct RawSender {
+    handle: Handle,
+    size: usize,
+}
+
+impl RawSender {
+    pub async fn send(&mut self, data: &[u8]) -> Result<u32> {
+        if data.len() != self.size {
+            return Err(Error::Size { expected: self.size, actual: data.len() });
+        }
+        self.handle.write(data).await
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.handle.close().await
+    }
+}
+
+pub struct Receiver<T> {
+    raw: RawReceiver,
+    ty: PhantomData<T>,
+}
+
+impl<T: Wire> Receiver<T> {
+    /// 返回 None 表示通道已失效。跨设备重连时保留仍然匹配的通道。
+    pub async fn recv(&mut self) -> Result<Option<T>> {
+        Ok(self.sample().await?.map(|s| s.data))
+    }
+
+    pub async fn sample(&mut self) -> Result<Option<Sample<T>>> {
+        poll_fn(|cx| self.poll_sample(cx)).await
+    }
+
+    pub fn poll_sample(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Sample<T>>>> {
+        self.raw.poll_sample(cx).map(|result| {
+            let Some(sample) = result? else { return Ok(None) };
+            Ok(Some(Sample {
+                generation: sample.generation,
+                host_mono_ns: sample.host_mono_ns,
+                data: T::decode(&sample.data)?,
+            }))
+        })
+    }
+
+    /// 本地累计丢弃或覆盖的样本数，含离线时清空的未读样本，独立于 daemon 的统计。
+    pub fn skipped(&self) -> u64 {
+        self.raw.skipped()
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.raw.close().await
+    }
+}
+
+pub struct Sender<T> {
+    handle: Handle,
+    buf: Vec<u8>,
+    ty: PhantomData<T>,
+}
+
+impl<T: Wire> Sender<T> {
+    /// 成功时返回入队请求号，可与 WriteFailed 对照。
+    pub async fn send(&mut self, data: &T) -> Result<u32> {
+        data.encode(&mut self.buf);
+        self.handle.write(&self.buf).await
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.handle.close().await
+    }
+}

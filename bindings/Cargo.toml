@@ -1,0 +1,12 @@
+[package]
+name = "trobot-bindings"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "trobot"
+crate-type = ["cdylib"]
+
+[dependencies]
+trobot-protocol = { path = ".." }

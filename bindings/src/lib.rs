@@ -1,0 +1,256 @@
+//! Linux C ABI. 句柄由此库创建和释放，数据缓冲区始终归调用者。
+use std::ffi::{CStr, c_char, c_int};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::task::{Context, Poll, Waker};
+use trobot_protocol::device::discovery::parse_uid;
+use trobot_protocol::trobot::{self, Board, Direction, Error, Event, Mode, RawReceiver, RawSender, block_on};
+
+const INVALID: c_int = 1;
+const SIZE: c_int = 6;
+const IO: c_int = 10;
+const AGAIN: c_int = -1;
+const INVALIDATED: c_int = -2;
+const DISCONNECTED: c_int = -3;
+const PROTOCOL: c_int = -4;
+const INTERNAL: c_int = -5;
+
+type Result<T> = std::result::Result<T, c_int>;
+
+fn status(error: Error) -> c_int {
+    match error {
+        Error::Status(code) => code.into(),
+        Error::Offline => 5,
+        Error::Size { .. } => SIZE,
+        Error::Limit => 9,
+        Error::Io(_) => IO,
+        Error::Invalidated => INVALIDATED,
+        Error::Disconnected => DISCONNECTED,
+        Error::Protocol => PROTOCOL,
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn trobot_error_string(code: c_int) -> *const c_char {
+    match code {
+        0 => c"success",
+        INVALID => c"invalid argument or closed handle",
+        2 => c"board or channel not found",
+        3 => c"ambiguous board name",
+        4 => c"writer busy or conflicting receiver mode",
+        5 => c"device offline or writer expired",
+        SIZE => c"payload size mismatch",
+        7 => c"stale generation",
+        8 => c"schema unavailable",
+        9 => c"resource limit exceeded",
+        IO => c"I/O error connecting to trobotd or transferring data",
+        AGAIN => c"no data available",
+        INVALIDATED => c"channel invalidated",
+        DISCONNECTED => c"trobotd disconnected",
+        PROTOCOL => c"invalid name or protocol error",
+        INTERNAL => c"internal SDK error",
+        _ => c"unknown trobotd status",
+    }.as_ptr()
+}
+
+fn call(action: impl FnOnce() -> Result<()>) -> c_int {
+    match catch_unwind(AssertUnwindSafe(action)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(code)) => code,
+        Err(_) => INTERNAL,
+    }
+}
+
+// C 字符串在同步调用返回前有效。输出指针可指向未初始化的存储。
+unsafe fn text<'a>(ptr: *const c_char) -> Result<&'a str> {
+    if ptr.is_null() {
+        return Err(INVALID);
+    }
+    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| INVALID)
+}
+
+unsafe fn create<T>(out: *mut *mut T, open: impl FnOnce() -> Result<T>) -> c_int {
+    call(|| {
+        if out.is_null() {
+            return Err(INVALID);
+        }
+        unsafe { out.write(std::ptr::null_mut()) };
+        let handle = Box::new(open()?);
+        unsafe { out.write(Box::into_raw(handle)) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_open(name: *const c_char, out: *mut *mut Board) -> c_int {
+    unsafe { create(out, || block_on(trobot::open(text(name)?)).map_err(status)) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_open_uid(hex24: *const c_char, out: *mut *mut Board) -> c_int {
+    let open = || {
+        let hex = unsafe { text(hex24)? };
+        let uid = parse_uid(hex).ok_or(INVALID)?;
+        block_on(trobot::open_uid(&uid)).map_err(status)
+    };
+    unsafe { create(out, open) }
+}
+
+#[repr(C)]
+struct BoardEvent {
+    kind: u32,
+    generation: u32,
+    request: u32,
+    handle: u32,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_poll_event(board: Option<&mut Board>, out: *mut BoardEvent) -> c_int {
+    call(|| {
+        let board = board.ok_or(INVALID)?;
+        if out.is_null() {
+            return Err(INVALID);
+        }
+        let Poll::Ready(event) = board.poll_event(&mut Context::from_waker(Waker::noop())) else {
+            return Err(AGAIN);
+        };
+        let event = match event.map_err(status)? {
+            Event::State(state) => BoardEvent {
+                kind: state.online.into(), generation: state.generation, request: 0, handle: 0,
+            },
+            Event::WriteFailed { generation, request, handle } => BoardEvent {
+                kind: 2, generation, request, handle,
+            },
+        };
+        unsafe { out.write(event) };
+        Ok(())
+    })
+}
+
+struct Channel<T> {
+    raw: T,
+    size: usize,
+}
+
+#[repr(C)]
+struct SampleInfo {
+    generation: u32,
+    host_mono_ns: u64,
+    skipped: u64,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_receiver_open(
+    board: Option<&Board>, direction: c_int, name: *const c_char, size: usize, mode: c_int,
+    out: *mut *mut Channel<RawReceiver>,
+) -> c_int {
+    let open = || {
+        let board = board.ok_or(INVALID)?;
+        let name = unsafe { text(name)? };
+        let dir = match direction {
+            0 => Direction::Tx,
+            1 => Direction::Rx,
+            _ => return Err(INVALID),
+        };
+        let mode = match mode {
+            0 => Mode::Queue,
+            1 => Mode::Latest,
+            _ => return Err(INVALID),
+        };
+        let raw = block_on(board.raw_receiver(dir, name, size, mode)).map_err(status)?;
+        Ok(Channel { raw, size })
+    };
+    unsafe { create(out, open) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_sample(
+    receiver: Option<&mut Channel<RawReceiver>>, data: *mut u8, size: usize, info: *mut SampleInfo,
+    wait: c_int,
+) -> c_int {
+    call(|| {
+        let receiver = receiver.ok_or(INVALID)?;
+        if size != receiver.size {
+            return Err(SIZE);
+        }
+        if data.is_null() || info.is_null() {
+            return Err(INVALID);
+        }
+        let raw = &mut receiver.raw;
+        let result = match wait {
+            1 => block_on(raw.sample()),
+            0 => match raw.poll_sample(&mut Context::from_waker(Waker::noop())) {
+                Poll::Pending => return Err(AGAIN),
+                Poll::Ready(result) => result,
+            },
+            _ => return Err(INVALID),
+        };
+        let sample = result.map_err(status)?.ok_or(INVALIDATED)?;
+        if sample.data.len() != size {
+            return Err(SIZE);
+        }
+        let meta = SampleInfo {
+            generation: sample.generation, host_mono_ns: sample.host_mono_ns, skipped: raw.skipped(),
+        };
+        unsafe {
+            data.copy_from_nonoverlapping(sample.data.as_ptr(), size);
+            info.write(meta);
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_sender_open(
+    board: Option<&Board>, name: *const c_char, size: usize, out: *mut *mut Channel<RawSender>,
+) -> c_int {
+    let open = || {
+        let board = board.ok_or(INVALID)?;
+        let name = unsafe { text(name)? };
+        let raw = block_on(board.raw_sender(name, size)).map_err(status)?;
+        Ok(Channel { raw, size })
+    };
+    unsafe { create(out, open) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_send(
+    sender: Option<&mut Channel<RawSender>>, data: *const u8, size: usize, request: *mut u32,
+) -> c_int {
+    call(|| {
+        let sender = sender.ok_or(INVALID)?;
+        if size != sender.size {
+            return Err(SIZE);
+        }
+        if data.is_null() || request.is_null() {
+            return Err(INVALID);
+        }
+        let data = unsafe { std::slice::from_raw_parts(data, size) };
+        let id = block_on(sender.raw.send(data)).map_err(status)?;
+        unsafe { request.write(id) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn trobot_receiver_close(receiver: Option<Box<Channel<RawReceiver>>>) -> c_int {
+    call(|| match receiver {
+        Some(receiver) => block_on(receiver.raw.close()).map_err(status),
+        None => Ok(()),
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn trobot_sender_close(sender: Option<Box<Channel<RawSender>>>) -> c_int {
+    call(|| match sender {
+        Some(sender) => block_on(sender.raw.close()).map_err(status),
+        None => Ok(()),
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn trobot_board_close(board: Option<Box<Board>>) -> c_int {
+    call(|| {
+        drop(board);
+        Ok(())
+    })
+}

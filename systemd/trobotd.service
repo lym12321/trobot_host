@@ -1,0 +1,11 @@
+[Unit]
+Description=TRobot device driver
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/trobotd
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target
