@@ -20,12 +20,13 @@ fn usage() -> String {
   trobot stats
 
 For a board publishing drive and receiving cmd:
-  trobot echo drive --count 3
+  trobot recv drive --count 3
   trobot send cmd vx=0 vy=0 rotate=0
 
 With one online board, omit BOARD. With several, use a name or UID:
   trobot channels chassis
-  trobot echo chassis/drive
+  trobot recv chassis/drive
+  trobot send --board chassis 0100ff
 
 trobot COMMAND                       Share devices through trobotd
   observe [BOARD/]CHANNEL [--raw] [--count N]   watch queued RX commands
@@ -48,13 +49,13 @@ trobot replay FILE [--schema]         Decode recorded fields with --schema
 Commands:
   list
   channels [BOARD] [--schema]
-  read [BOARD] [--count N]              print one raw message per line in hex
-  write [BOARD] HEX                     send one raw message, e.g. 0100ff
-  echo [BOARD/]CHANNEL [--raw] [--count N]   read board output (TX)
+  recv [--board BOARD] [--count N]      print one message per line in hex
+  send [--board BOARD] HEX              send one message, e.g. 0100ff
+  recv [BOARD/]CHANNEL [--raw] [--count N]   read board output (alias: echo)
+  send [BOARD/]CHANNEL (FIELD=VALUE ... | --raw HEX)   write board input (RX)
   bench [--seconds N]                   direct, both directions (default 5 s each)
   bench [BOARD/]CHANNEL [--seconds N]   receive throughput (default 5 s)
   bench --upload [--seconds N]          direct, host to board only
-  send [BOARD/]CHANNEL (FIELD=VALUE ... | --raw HEX)   write board input (RX)
   stats [BOARD]
 
 PORT is a COM port or a device path. Default handshake tries 2000000 then 115200.
@@ -85,24 +86,20 @@ fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>> {
         }
         ["stats"] => Ok(Command::Stats(None)),
         ["stats", board] => Ok(Command::Stats(Some(board))),
-        ["read", rest @ ..] => {
-            let (board, options) = match rest {
-                [board, options @ ..] if !board.starts_with('-') => (Some(*board), options),
-                _ => (None, rest),
-            };
-            let count = match options {
-                [] => None,
-                ["--count", n] => Some(parse_count(Some(n))?),
-                _ => return Err("expected read [BOARD] [--count N]".into()),
-            };
-            Ok(Command::Read { board, count })
+        ["recv", "--board", board, options @ ..] => recv_bytes(Some(board), options),
+        ["read", board, options @ ..] if !board.starts_with('-') => recv_bytes(Some(board), options),
+        ["recv" | "read", options @ ..] if options.first().is_none_or(|s| s.starts_with('-')) => {
+            recv_bytes(None, options)
         }
-        ["write", hex] => Ok(Command::Write { board: None, data: send::hex(hex)? }),
-        ["write", board, hex] => Ok(Command::Write { board: Some(board), data: send::hex(hex)? }),
+        ["send", "--board", board, hex] | ["write", board, hex] => {
+            Ok(Command::Write { board: Some(board), data: send::hex(hex)? })
+        }
+        ["send", "--board", ..] => Err("expected send --board BOARD HEX".into()),
+        ["send" | "write", hex] => Ok(Command::Write { board: None, data: send::hex(hex)? }),
         ["bench"] | ["bench", "--seconds", ..] => {
             Ok(Command::Bandwidth { duration: bench_duration(&args[1..])?, upload_only: false })
         }
-        [op @ ("echo" | "observe" | "send" | "bench"), path, options @ ..] => {
+        [op @ ("recv" | "echo" | "observe" | "send" | "bench"), path, options @ ..] => {
             let (board, name) = match path.split_once('/') {
                 Some((board, name)) => (Some(board), name),
                 None => (None, *path),
@@ -118,12 +115,9 @@ fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>> {
                 return Ok(Command::Bench { board, name, duration });
             }
             if *op == "send" {
-                if options.is_empty() {
-                    return Err("expected FIELD=VALUE or --raw HEX".into());
-                }
                 return Ok(Command::Send { board, name, args: options });
             }
-            let dir = if *op == "echo" { Direction::Tx } else { Direction::Rx };
+            let dir = if *op == "observe" { Direction::Rx } else { Direction::Tx };
             let mut count = None;
             let mut raw = false;
             let mut opts = options.iter();
@@ -138,6 +132,15 @@ fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>> {
         }
         _ => Err(usage().into()),
     }
+}
+
+fn recv_bytes<'a>(board: Option<&'a str>, options: &[&str]) -> Result<Command<'a>> {
+    let count = match options {
+        [] => None,
+        ["--count", n] => Some(parse_count(Some(n))?),
+        _ => return Err("expected recv [--board BOARD] [--count N]".into()),
+    };
+    Ok(Command::Read { board, count })
 }
 
 fn bench_duration(options: &[&str]) -> Result<Duration> {
@@ -382,7 +385,7 @@ fn run() -> Result<()> {
         ["--usb", rest @ ..] => direct("--usb", rest),
         ["--serial", path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
         #[cfg(windows)]
-        ["list" | "channels" | "stats" | "echo" | "send" | "bench" | "observe" | "read" | "write", ..] => direct("--usb", &args),
+        ["list" | "channels" | "stats" | "recv" | "echo" | "send" | "bench" | "observe" | "read" | "write", ..] => direct("--usb", &args),
         #[cfg(windows)]
         [path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
         #[cfg(target_os = "linux")]
@@ -400,4 +403,17 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[test]
+fn raw_messages_and_channels_have_distinct_targets() {
+    assert!(matches!(parse(&["send", "fe00"]), Ok(Command::Write { board: None, data }) if data == [0xfe, 0]));
+    assert!(matches!(parse(&["send", "fe00", "--raw", "01"]),
+                     Ok(Command::Send { name: "fe00", args: ["--raw", "01"], .. })));
+    assert!(matches!(parse(&["recv", "drive", "--count", "2"]),
+                     Ok(Command::Watch { name: "drive", dir: Direction::Tx, count: Some(2), .. })));
+    assert!(matches!(parse(&["recv", "--board", "drive", "--count", "2"]),
+                     Ok(Command::Read { board: Some("drive"), count: Some(2) })));
+    assert!(parse(&["send", "--board", "drive"]).is_err());
+    assert!(parse(&["recv", "--count", "0"]).is_err());
 }

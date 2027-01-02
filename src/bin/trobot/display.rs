@@ -22,7 +22,7 @@ pub fn empty_channels() {
 pub fn missing_channel(dir: Direction, name: &str, other: bool) -> String {
     match (dir, other) {
         (Direction::Tx, true) => format!("'{name}' is RX (board input), use send to write or observe via trobotd"),
-        (Direction::Rx, true) => format!("'{name}' is TX (board output), use echo"),
+        (Direction::Rx, true) => format!("'{name}' is TX (board output), use recv"),
         (Direction::Tx, false) => format!("no TX channel '{name}'"),
         (Direction::Rx, false) => format!("no RX channel '{name}'"),
     }

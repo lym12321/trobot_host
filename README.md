@@ -31,22 +31,24 @@ trobot channels --schema
 
 ## 收发数据
 
-板端用 `bridge::on_receive` 接收字节，用 `bridge::send` 发送。通过 `trobotd` 调试时，在一个终端运行 `trobot read`，另一个终端运行 `trobot write 0100ff`。每行是一条十六进制消息。直连时，`trobot --usb write 0100ff` 会同时打印板端在退订前发出的消息。
+直接收发字节时，在一个终端运行 `trobot recv`，另一个终端运行 `trobot send 0100ff`。每行是一条十六进制消息。板端用 `bridge::on_receive` 接收，用 `bridge::send` 发送。
+
+USB 直连时，`trobot --usb send 0100ff` 会同时打印板端在退订前发出的消息。
 
 以底盘为例，板端通过 `drive`（TX）发布轮速，通过 `cmd`（RX）接收速度指令。使用时按通道列表替换名称和字段。
 
 | 用途 | 命令 |
 | --- | --- |
-| 读取三帧轮速 | `trobot echo drive --count 3` |
+| 读取三帧轮速 | `trobot recv drive --count 3` |
 | 发送零速度指令 | `trobot send cmd vx=0 vy=0 rotate=0` |
 | 查看其他程序发出的指令 | `trobot observe cmd` |
 | 测量轮速通道的接收速率 | `trobot bench drive` |
 | 录制全部通道，按 Ctrl+C 结束 | `trobot record --all --output run.trlog` |
 | 按字段查看录制内容 | `trobot replay run.trlog --schema` |
 
-多板时指定板名，如 `trobot echo chassis/drive`。板名相同时，用 `trobot list` 列出的 UID 替换板名。
+多板时，直接收发用 `trobot recv --board chassis` 和 `trobot send --board chassis 0100ff`。具名通道用 `板名/通道名`，如 `trobot recv chassis/drive`。板名相同时可换成 `trobot list` 列出的 UID。
 
-通过 `trobotd` 运行 `echo`、`observe` 或 `record` 时，断线后会等待原板和同名通道恢复。录制时其他通道继续收帧。
+通过 `trobotd` 运行 `recv`、`observe` 或 `record` 时，断线后会等待原板恢复。具名通道还会等待同名通道重新出现，录制时其他通道继续收帧。
 
 ## 应用开发
 
