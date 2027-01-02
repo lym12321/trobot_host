@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use trobot_protocol::device::Message;
 use trobot_protocol::device::direct::{Port, Result};
-use trobot_protocol::device::discovery::{Board, Channel, Direction, Progress, parse_uid};
+use trobot_protocol::device::discovery::{Board, Channel, Direction, Discovery, Progress, RAW_ID, Raw, parse_uid};
 
 fn usage() -> String {
     #[cfg(target_os = "linux")]
@@ -48,6 +48,8 @@ trobot replay FILE [--schema]         Decode recorded fields with --schema
 Commands:
   list
   channels [BOARD] [--schema]
+  read [BOARD] [--count N]              print one raw message per line in hex
+  write [BOARD] HEX                     send one raw message, e.g. 0100ff
   echo [BOARD/]CHANNEL [--raw] [--count N]   read board output (TX)
   bench [--seconds N]                   direct, both directions (default 5 s each)
   bench [BOARD/]CHANNEL [--seconds N]   receive throughput (default 5 s)
@@ -63,6 +65,8 @@ enum Command<'a> {
     List,
     Channels { board: Option<&'a str>, schema: bool },
     Stats(Option<&'a str>),
+    Read { board: Option<&'a str>, count: Option<usize> },
+    Write { board: Option<&'a str>, data: Vec<u8> },
     Bench { board: Option<&'a str>, name: &'a str, duration: Duration },
     Bandwidth { duration: Duration, upload_only: bool },
     Send { board: Option<&'a str>, name: &'a str, args: &'a [&'a str] },
@@ -81,6 +85,20 @@ fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>> {
         }
         ["stats"] => Ok(Command::Stats(None)),
         ["stats", board] => Ok(Command::Stats(Some(board))),
+        ["read", rest @ ..] => {
+            let (board, options) = match rest {
+                [board, options @ ..] if !board.starts_with('-') => (Some(*board), options),
+                _ => (None, rest),
+            };
+            let count = match options {
+                [] => None,
+                ["--count", n] => Some(parse_count(Some(n))?),
+                _ => return Err("expected read [BOARD] [--count N]".into()),
+            };
+            Ok(Command::Read { board, count })
+        }
+        ["write", hex] => Ok(Command::Write { board: None, data: send::hex(hex)? }),
+        ["write", board, hex] => Ok(Command::Write { board: Some(board), data: send::hex(hex)? }),
         ["bench"] | ["bench", "--seconds", ..] => {
             Ok(Command::Bandwidth { duration: bench_duration(&args[1..])?, upload_only: false })
         }
@@ -181,6 +199,62 @@ fn opposite(dir: Direction) -> Direction {
     }
 }
 
+fn read_bytes(count: Option<usize>, mut next: impl FnMut(&mut String) -> Result<bool>) -> Result<()> {
+    listen_for_stop()?;
+    let mut stdout = io::stdout().lock();
+    let mut line = String::new();
+    let mut seen = 0;
+    while running(count, seen) {
+        if next(&mut line)? {
+            write_sample(&mut stdout, format_args!("{line}"))?;
+            seen += 1;
+        }
+    }
+    Ok(())
+}
+
+fn raw_mode(port: &mut Port, scan: &mut Discovery, action: Raw) -> Result<()> {
+    use trobot_protocol::device::Error;
+    let mut query = scan.raw(action);
+    port.query("raw", query.request(), 2, |msg| match query.receive(msg) {
+        Err(Error::Status(3)) => Ok(Progress::Ready(Err("board has no bridge::on_receive callback".into()))),
+        Err(Error::Status(7)) => Ok(Progress::Ready(Err("raw messages require updated Bridge firmware".into()))),
+        Ok(Progress::Ready(())) => Ok(Progress::Ready(Ok(()))),
+        Ok(_) => Ok(Progress::Ignored),
+        Err(e) => Err(e),
+    })?.ok_or("missing RAW acknowledgement")?
+}
+
+fn direct_send(port: &mut Port, scan: &mut Discovery, ch: Option<&Channel>, payload: &[u8]) -> Result<()> {
+    let before = port.stats(scan)?;
+    let (id, name) = if let Some(ch) = ch {
+        (ch.id, ch.name.as_str())
+    } else {
+        raw_mode(port, scan, Raw::Write)?;
+        raw_mode(port, scan, Raw::Listen)?;
+        (RAW_ID, "raw")
+    };
+    port.send(Message { id, payload })?;
+    if ch.is_none() {
+        // 退订确认前排空板端已提交的回复，直连命令退出后无法再共享本次会话。
+        let mut stop = scan.raw(Raw::Stop);
+        let mut line = String::new();
+        port.query("raw stop", stop.request(), 2, |msg| {
+            if msg.id == RAW_ID {
+                display::payload(&mut line, &[], msg.payload);
+                println!("{line}");
+            }
+            stop.receive(msg)
+        })?;
+    }
+    let after = port.stats(scan).map_err(|e| format!("write unconfirmed: {e}"))?;
+    if after.sessions != before.sessions || after.rx_accepted.wrapping_sub(before.rx_accepted) != 1 {
+        return Err(format!("{name}: expected one new RX message, check board stats").into());
+    }
+    println!("{name}  {} B  rx_accepted={}", payload.len(), after.rx_accepted);
+    Ok(())
+}
+
 fn direct(path: &str, args: &[&str]) -> Result<()> {
     let (baud, args) = match args {
         ["--baud", rate, rest @ ..] if path != "--usb" => (Some(rate.parse()?), rest),
@@ -191,6 +265,7 @@ fn direct(path: &str, args: &[&str]) -> Result<()> {
         Command::Watch { dir: Direction::Rx, .. } => return Err("observe requires trobotd".into()),
         Command::List | Command::Bandwidth { .. } => None,
         Command::Channels { board, .. } | Command::Stats(board) | Command::Watch { board, .. }
+        | Command::Read { board, .. } | Command::Write { board, .. }
         | Command::Send { board, .. } | Command::Bench { board, .. } => board,
     };
     let (mut port, mut scan, board) = match baud {
@@ -231,16 +306,32 @@ fn direct(path: &str, args: &[&str]) -> Result<()> {
         Command::Bandwidth { duration, upload_only } => {
             bench::bandwidth(&mut port, &mut scan, &board, duration, upload_only)?;
         }
+        Command::Write { data, .. } => {
+            if data.len() > board.max_payload as usize {
+                return Err(format!("expected at most {} bytes", board.max_payload).into());
+            }
+            direct_send(&mut port, &mut scan, None, &data)?;
+        }
+        Command::Read { count, .. } => {
+            raw_mode(&mut port, &mut scan, Raw::Listen)?;
+            let result = read_bytes(count, |line| {
+                let sample = port.wait(|msg| {
+                    if msg.id != RAW_ID || msg.payload.len() > board.max_payload as usize {
+                        return Ok(Progress::Ignored);
+                    }
+                    display::payload(line, &[], msg.payload);
+                    Ok(Progress::Ready(()))
+                })?;
+                Ok(matches!(sample, Progress::Ready(())))
+            });
+            let stop = raw_mode(&mut port, &mut scan, Raw::Stop);
+            result?;
+            stop?;
+        }
         Command::Send { name, args, .. } => {
             let ch = direct_channel(&board, Direction::Rx, name)?;
             let payload = send::encode(ch, args, || port.schema(&mut scan, Direction::Rx, ch))?;
-            let before = port.stats(&mut scan)?;
-            port.send(Message { id: ch.id, payload: &payload })?;
-            let after = port.stats(&mut scan).map_err(|e| format!("write unconfirmed: {e}"))?;
-            if after.sessions != before.sessions || after.rx_accepted.wrapping_sub(before.rx_accepted) != 1 {
-                return Err(format!("{name}: expected one new RX message, check board stats").into());
-            }
-            println!("{name}  {} B  rx_accepted={}", payload.len(), after.rx_accepted);
+            direct_send(&mut port, &mut scan, Some(ch), &payload)?;
         }
         Command::Watch { name, dir, raw, count, .. } => {
             let ch = direct_channel(&board, dir, name)?;
@@ -291,7 +382,7 @@ fn run() -> Result<()> {
         ["--usb", rest @ ..] => direct("--usb", rest),
         ["--serial", path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
         #[cfg(windows)]
-        ["list" | "channels" | "stats" | "echo" | "send" | "bench" | "observe", ..] => direct("--usb", &args),
+        ["list" | "channels" | "stats" | "echo" | "send" | "bench" | "observe" | "read" | "write", ..] => direct("--usb", &args),
         #[cfg(windows)]
         [path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
         #[cfg(target_os = "linux")]

@@ -12,11 +12,10 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 use trobot_protocol::device::{Baud, Message};
-use trobot_protocol::device::discovery::{Direction::Tx, FieldKey, format_uid};
-use trobot_protocol::ipc::{self, BUSY, Frame, INVALID, IO, Mode, NOT_FOUND, OFFLINE, Operation::*};
+use trobot_protocol::device::discovery::{self, Direction::Tx, FieldKey, RAW_ID, format_uid};
+use trobot_protocol::ipc::{self, BUSY, Frame, INVALID, IO, Mode, NOT_FOUND, OFFLINE, Operation::*, SIZE};
 use trobot_protocol::trobot::now_ns;
 
-const SIZE: u16 = 6;
 const LIMIT: u16 = 9;
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -84,6 +83,8 @@ impl Port {
                 return Ok(());
             }
             Subscribe { name, mode } => (Role::Tx, name, mode),
+            SubscribeBytes => (Role::Tx, "", Mode::Queue),
+            AcquireBytes => (Role::Writer, "", Mode::Queue),
             Observe { name, mode } => (Role::Observer, name, mode),
             RecordRx(name) => (Role::Observer, name, Mode::Queue),
             Acquire(name) => (Role::Writer, name, Mode::Queue),
@@ -91,9 +92,9 @@ impl Port {
                 if written != generation {
                     return Err(ipc::STALE);
                 }
-                let h = client.handles.iter().find(|h| h.role == Role::Writer && h.number == handle)
+                let h = client.handles.iter().find(|h| h.role == Role::Writer && h.number == handle && h.waiting == 0)
                     .ok_or(BUSY)?;
-                if data.len() != h.size as usize {
+                if data.len() > h.size as usize || (!h.name.is_empty() && data.len() != h.size as usize) {
                     return Err(SIZE);
                 }
                 if dev.commands.len() >= dev.command_limit() {
@@ -124,8 +125,18 @@ impl Port {
             }
             _ => return Err(INVALID),
         };
-        let channels = if role == Role::Tx { &board.tx } else { &board.rx };
-        let ch = channels.iter().find(|c| c.name == name).ok_or(NOT_FOUND)?;
+        // 空请求体独占此路径，具名通道始终有非空名称。
+        let raw;
+        let ch = if name.is_empty() {
+            if !board.raw_available() {
+                return Err(INVALID);
+            }
+            raw = discovery::Channel { id: RAW_ID, size: board.max_payload, name: String::new() };
+            &raw
+        } else {
+            let channels = if role == Role::Tx { &board.tx } else { &board.rx };
+            channels.iter().find(|c| c.name == name).ok_or(NOT_FOUND)?
+        };
         let id = ch.id;
         let size = ch.size;
         let record = matches!(frame.op, RecordRx(_));
@@ -138,7 +149,7 @@ impl Port {
             if role == Role::Writer && self.clients.iter().any(|c| c.find(role, id).is_some()) {
                 return Err(BUSY);
             }
-            if role == Role::Tx && !dev.subscribed(id) {
+            if (role == Role::Tx && !dev.subscribed(id)) || matches!(frame.op, AcquireBytes) {
                 self.clients[idx].register(role, ch, mode, request);
                 return Ok(());
             }

@@ -104,6 +104,22 @@ pub fn run(command: Command<'_>) -> Result<()> {
         Command::Bandwidth { .. } => {
             return Err("use 'trobot --usb bench' for a direct link test or 'trobot bench [BOARD/]CHANNEL' with trobotd".into());
         }
+        Command::Read { board, count } => {
+            let board = open(board)?;
+            block_on(board.listen())?;
+            super::read_bytes(count, |line| {
+                let Some(data) = block_on_until(board.read(), Instant::now() + Duration::from_millis(200)) else {
+                    return Ok(false);
+                };
+                display::payload(line, &[], &data?);
+                Ok(true)
+            })?;
+        }
+        Command::Write { board, data } => {
+            let board = open(board)?;
+            let request = block_on(board.write(&data))?;
+            println!("raw  {} B  submitted request={request}", data.len());
+        }
         Command::Send { board, name, args } => {
             let board = open(board)?;
             let generation = board.generation()?;

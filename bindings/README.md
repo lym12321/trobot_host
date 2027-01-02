@@ -58,7 +58,21 @@ with trobot.Board() as board:
 
 回调在调用 `spin()` 的线程依次执行。每个 Board 由一个线程分发，调用 `board.close()` 可退出。已有主循环时用 `board.spin_once(timeout=0.1)` 处理一条通知，超时返回 `False`。未注册写失败回调时，分发到写失败通知会抛出 `RuntimeError`。直接读取事件可用 `board.poll_event()`。[ROS 2 示例](../examples/ros2/bridge.py)
 
-### 字段和原始字节
+### 变长消息
+
+板端用 `bridge::on_receive` 接收，用 `bridge::write` 发送。上位机直接传字节。
+
+```python
+with trobot.Board() as board:
+    board.write(b"hello\x00")
+    print(board.read(timeout=1))
+```
+
+首次读写自动订阅，写入前就能接收回包。`read()` 按到达顺序取一条 `bytes`，超时返回 `None`。同一块板的所有读者共享板端发出的消息。队列满时丢新消息，断线时清掉未读消息，重连后恢复订阅。
+
+每条消息至少 1 B，USB Bulk 最多 2044 B，CDC 和 UART 最多 480 B。板端缺少接收回调时写入报 `NO_RECEIVER`。遇到 `RAW_UNSUPPORTED` 时更新 Bridge 固件和 `trobotd`。
+
+### 具名通道的字段和字节
 
 SDK 默认按板端字段表解码，数组返回元组。按字段名发送时要给出全部字段。板端省略字段表时读取结果为 `bytes`，只描述部分字段时可读出这些字段。两种情况下都可以用 `board.send("cmd", payload)` 发送完整字节串。
 
@@ -152,6 +166,8 @@ C++ 也支持回调。用 `auto id = board.subscribe<drive_t>("drive", on_drive)
 
 ## C 接口和原始字节
 
-[C 接口](trobot.h) 返回状态码。读写缓冲区长度须与通道一致，尺寸错误返回 `TROBOT_SIZE`，原样本保留。C++ 用 `board.subscribe("drive", 20)` 和 `board.publisher("cmd", 12)` 绑定原始字节，读写用 `std::span`。异常 `trobot::error` 的 `code` 对应 C 状态码。
+变长消息用 `board.write(bytes)` 和 `board.read()`。`board.read(100ms)` 超时返回 `std::nullopt`。C 接口用 `trobot_write` 和 `trobot_read`，接收缓冲区至少为 `TROBOT_MAX_PAYLOAD` 字节。
+
+[C 接口](trobot.h) 返回状态码。具名通道的读写缓冲区长度须与通道一致，尺寸错误返回 `TROBOT_SIZE`，原样本保留。C++ 用 `board.subscribe("drive", 20)` 和 `board.publisher("cmd", 12)` 绑定原始字节，读写用 `std::span`。异常 `trobot::error` 的 `code` 对应 C 状态码。
 
 每个进程分别打开设备，每个句柄串行操作。Python 在 `fork` 后读写继承的句柄会抛出 `ValueError`。长期运行的程序用 `spin()` 或 `poll_event()` 处理连接和写失败通知，SDK 最多保留 256 条未读事件。

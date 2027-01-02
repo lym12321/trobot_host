@@ -16,6 +16,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace trobot {
 
@@ -31,7 +32,7 @@ namespace detail {
 
 template <class T>
 consteval int field_type() {
-    if constexpr (std::is_same_v<T, uint8_t>) return TROBOT_U8;
+    if constexpr (std::is_same_v<T, uint8_t> || std::is_same_v<T, char>) return TROBOT_U8;
     if constexpr (std::is_same_v<T, int8_t>) return TROBOT_I8;
     if constexpr (std::is_same_v<T, uint16_t>) return TROBOT_U16;
     if constexpr (std::is_same_v<T, int16_t>) return TROBOT_I16;
@@ -387,6 +388,27 @@ public:
 
     raw_publisher publisher(const char *name, size_t size) const {
         return {ptr_, name, size};
+    }
+
+    uint32_t write(std::span<const uint8_t> data) const {
+        uint32_t request;
+        detail::check(trobot_write(ptr_.get(), data.data(), data.size(), &request));
+        return request;
+    }
+
+    std::optional<std::vector<uint8_t>> read(std::chrono::milliseconds timeout) const {
+        std::array<uint8_t, TROBOT_MAX_PAYLOAD> data;
+        size_t size;
+        const int status = trobot_read(ptr_.get(), data.data(), data.size(), &size, detail::timeout_ms(timeout));
+        if (status == TROBOT_AGAIN) return std::nullopt;
+        detail::check(status);
+        return std::vector<uint8_t>(data.begin(), data.begin() + size);
+    }
+
+    std::vector<uint8_t> read() const {
+        for (;;) {
+            if (auto data = read(std::chrono::milliseconds{UINT32_MAX})) return std::move(*data);
+        }
     }
 
     template <class T>

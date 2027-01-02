@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
-use trobot_protocol::device::discovery::{Board, Direction, Discovery, FieldKey, Progress};
+use trobot_protocol::device::discovery::{Board, Direction, Discovery, FieldKey, Progress, RAW_ID, Raw};
 use trobot_protocol::device::{self, Codec, Message, SerialRx, serial};
 use trobot_protocol::ipc::{NOT_FOUND, NO_SCHEMA, Operation::*};
 
@@ -17,6 +17,7 @@ enum Request {
     Channels,
     NextTx(u16),
     Change(u16, bool),
+    Raw(Raw),
     Schema(FieldKey),
     Stats { through: u64 },
 }
@@ -53,6 +54,7 @@ pub struct Device {
     pub last_queued_ns: u64,
     scan: Discovery,
     confirmed: Vec<bool>,
+    raw_tx: bool,
     pending: Option<Pending>,
     heartbeat: Instant,
 }
@@ -88,6 +90,7 @@ impl Device {
             last_queued_ns: 0,
             scan,
             confirmed: Vec::new(),
+            raw_tx: false,
             pending: None,
             heartbeat: Instant::now(),
         }
@@ -121,6 +124,7 @@ impl Device {
         let payload = match request {
             Request::Hello | Request::Channels => self.scan.request(),
             Request::NextTx(id) => self.scan.channel_request(Direction::Tx, id),
+            Request::Raw(action) => self.scan.raw(action).request(),
             Request::Change(id, on) => {
                 let ch = &self.board.as_ref().unwrap().tx[id as usize - 1];
                 self.scan.subscription(ch, on).request()
@@ -143,6 +147,9 @@ impl Device {
     }
 
     pub fn subscribed(&self, id: u16) -> bool {
+        if id == RAW_ID && self.confirmed.len() < RAW_ID as usize {
+            return self.raw_tx && !self.pending.as_ref().is_some_and(|p| p.request == Request::Raw(Raw::Stop));
+        }
         self.confirmed[id as usize - 1]
             && !self.pending.as_ref().is_some_and(|p| p.request == Request::Change(id, false))
     }
@@ -167,6 +174,17 @@ impl Device {
             let want = clients.iter().any(|c| c.find(Role::Tx, ch.id).is_some());
             if want != self.confirmed[ch.id as usize - 1] {
                 self.begin(Request::Change(ch.id, want))?;
+                return Ok(TIMEOUT);
+            }
+        }
+        if board.raw_available() {
+            let want = clients.iter().any(|c| c.find(Role::Tx, RAW_ID).is_some());
+            if want != self.raw_tx {
+                self.begin(Request::Raw(if want { Raw::Listen } else { Raw::Stop }))?;
+                return Ok(TIMEOUT);
+            }
+            if clients.iter().any(|c| c.find(Role::Writer, RAW_ID).is_some_and(|h| h.waiting != 0)) {
+                self.begin(Request::Raw(Raw::Write))?;
                 return Ok(TIMEOUT);
             }
         }
@@ -289,8 +307,13 @@ impl Device {
             let Some(msg) = self.codec.next(&mut input).map_err(protocol)? else { continue };
             if msg.id != 0 {
                 let idx = msg.id as usize - 1;
-                let Some(ch) = self.board.as_ref().and_then(|b| b.tx.get(idx)) else { continue };
-                if !self.confirmed[idx] || msg.payload.len() != ch.size as usize {
+                let Some(board) = &self.board else { continue };
+                let accepted = if msg.id == RAW_ID && self.raw_tx {
+                    msg.payload.len() <= board.max_payload as usize
+                } else {
+                    board.tx.get(idx).is_some_and(|ch| self.confirmed[idx] && msg.payload.len() == ch.size as usize)
+                };
+                if !accepted {
                     continue;
                 }
                 let at = trobot_protocol::trobot::now_ns();
@@ -303,7 +326,7 @@ impl Device {
             if p.sent != p.bytes.len() {
                 continue;
             }
-            let subscription = matches!(p.request, Request::Change(..));
+            let subscription = matches!(p.request, Request::Change(..) | Request::Raw(..));
             match p.request {
                 Request::Hello | Request::Channels => match self.scan.receive(msg).map_err(protocol)? {
                     Progress::Ignored => continue,
@@ -338,6 +361,26 @@ impl Device {
                         }
                     }
                 }
+                Request::Raw(action) => {
+                    let status = match self.scan.raw(action).receive(msg) {
+                        Ok(Progress::Ignored) => continue,
+                        Ok(_) => {
+                            if action != Raw::Write {
+                                self.raw_tx = action == Raw::Listen;
+                            }
+                            0
+                        }
+                        Err(device::Error::Status(3)) if action == Raw::Write => NOT_FOUND,
+                        Err(device::Error::Status(1 | 7)) if action != Raw::Stop => INVALID,
+                        Err(e) => return Err(protocol(e)),
+                    };
+                    if action != Raw::Stop {
+                        let role = if action == Raw::Write { Role::Writer } else { Role::Tx };
+                        for client in &mut *clients {
+                            client.confirm(role, RAW_ID, status);
+                        }
+                    }
+                }
                 Request::Change(id, on) => {
                     let idx = id as usize - 1;
                     let ch = &self.board.as_ref().unwrap().tx[idx];
@@ -353,7 +396,7 @@ impl Device {
                     };
                     if on {
                         for client in &mut *clients {
-                            client.confirm(ch, status);
+                            client.confirm(Role::Tx, id, status);
                         }
                     }
                 }
@@ -415,6 +458,39 @@ fn device_with_tx(ch: device::discovery::Channel) -> (Device, std::os::unix::net
     dev.board = Some(board);
     dev.confirmed = vec![false];
     (dev, peer)
+}
+
+#[test]
+fn raw_acquire_waits_for_receiver_and_fails_on_disconnect() {
+    use std::os::unix::net::UnixStream;
+    use trobot_protocol::device::discovery::Channel;
+    use trobot_protocol::ipc::{Frame, Mode, OFFLINE};
+
+    let (socket, mut reader) = UnixStream::pair().unwrap();
+    let mut clients = [Client::new(socket)];
+    let (mut dev, mut peer) = device_with_tx(Channel { id: 1, name: "raw".into(), size: 4 });
+    dev.online = true;
+    let bytes = Channel { id: RAW_ID, name: String::new(), size: 480 };
+    clients[0].register(Role::Writer, &bytes, Mode::Queue, 5);
+    dev.schedule(&mut clients, 1).unwrap();
+    dev.write().unwrap();
+    assert!(!clients[0].writing());
+    let ack = Message { id: 0, payload: &[0x88, 3, 1, 0] };
+    peer.write_all(&ack.encode_serial().unwrap()).unwrap();
+    dev.read(&mut clients, &mut Some([0; 12]), 1).unwrap();
+    assert!(clients[0].handles.is_empty());
+    clients[0].register(Role::Writer, &bytes, Mode::Queue, 6);
+    clients[0].offline(2);
+    assert!(clients[0].handles.is_empty());
+    while clients[0].writing() {
+        clients[0].flush().unwrap();
+    }
+    drop(clients);
+    let mut buf = Vec::new();
+    for (request, status) in [(5, NOT_FOUND), (6, OFFLINE)] {
+        let frame = Frame::read_from(&mut reader, &mut buf).unwrap();
+        assert_eq!(frame, Frame { request, op: AcquireError(status) });
+    }
 }
 
 #[test]

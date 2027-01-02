@@ -3,6 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+use trobot_protocol::device::USB_LIMIT;
 use trobot_protocol::device::discovery::{format_uid, parse_uid};
 use trobot_protocol::trobot::{
     self, Board, Direction, Error, Event, RawReceiver, RawPublisher, block_on, block_on_until,
@@ -16,6 +17,8 @@ const INVALIDATED: c_int = -2;
 const DISCONNECTED: c_int = -3;
 const PROTOCOL: c_int = -4;
 const INTERNAL: c_int = -5;
+const RAW_UNSUPPORTED: c_int = -6;
+const NO_RECEIVER: c_int = -7;
 
 type Result<T> = std::result::Result<T, c_int>;
 
@@ -30,6 +33,8 @@ fn status(error: Error) -> c_int {
         Error::Invalidated => INVALIDATED,
         Error::Disconnected => DISCONNECTED,
         Error::Protocol => PROTOCOL,
+        Error::RawUnsupported => RAW_UNSUPPORTED,
+        Error::NoReceiver => NO_RECEIVER,
     }
 }
 
@@ -52,6 +57,8 @@ extern "C" fn trobot_error_string(code: c_int) -> *const c_char {
         DISCONNECTED => c"cannot reach trobotd",
         PROTOCOL => c"invalid name or protocol error",
         INTERNAL => c"internal SDK error",
+        RAW_UNSUPPORTED => c"raw messages require an updated trobotd and Bridge firmware",
+        NO_RECEIVER => c"board has no bridge::on_receive callback",
         _ => c"unknown trobotd status",
     }.as_ptr()
 }
@@ -429,6 +436,51 @@ unsafe extern "C" fn trobot_publish(
         }
         let data = unsafe { std::slice::from_raw_parts(data, size) };
         let id = block_on(sender.raw.publish(data, generation)).map_err(status)?;
+        unsafe { request.write(id) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_read(
+    board: Option<&Board>, data: *mut u8, capacity: usize, size: *mut usize, timeout_ms: u32,
+) -> c_int {
+    call(|| {
+        let board = board.ok_or(INVALID)?;
+        if data.is_null() || size.is_null() {
+            return Err(INVALID);
+        }
+        if capacity < USB_LIMIT {
+            return Err(SIZE);
+        }
+        block_on(board.listen()).map_err(status)?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+        let bytes = block_on_until(board.read(), deadline).ok_or(AGAIN)?.map_err(status)?;
+        if bytes.len() > capacity {
+            return Err(SIZE);
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            size.write(bytes.len());
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_write(
+    board: Option<&Board>, data: *const u8, size: usize, request: *mut u32,
+) -> c_int {
+    call(|| {
+        let board = board.ok_or(INVALID)?;
+        if request.is_null() || data.is_null() {
+            return Err(INVALID);
+        }
+        if !(1..=USB_LIMIT).contains(&size) {
+            return Err(SIZE);
+        }
+        let data = unsafe { std::slice::from_raw_parts(data, size) };
+        let id = block_on(board.write(data)).map_err(status)?;
         unsafe { request.write(id) };
         Ok(())
     })

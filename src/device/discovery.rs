@@ -8,7 +8,18 @@ const SUBSCRIBE: u8 = 4;
 const UNSUBSCRIBE: u8 = 5;
 const STATS: u8 = 6;
 const BENCH: u8 = 7;
+const RAW: u8 = 8;
 const NO_SCHEMA: u8 = 4;
+
+pub const RAW_ID: u16 = u16::MAX - 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Raw {
+    Stop = 0,
+    Listen = 1,
+    Write = 2,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -55,6 +66,10 @@ pub fn parse_uid(hex: &str) -> Option<[u8; 12]> {
 }
 
 impl Board {
+    pub fn raw_available(&self) -> bool {
+        self.tx.len() < RAW_ID as usize && self.rx.len() < RAW_ID as usize
+    }
+
     pub fn channels(&self, dir: Direction) -> &[Channel] {
         match dir {
             Direction::Tx => &self.tx,
@@ -264,6 +279,10 @@ impl Discovery {
     /// 0 停止，1..=32 请求设备发送一批，65535 开启设备接收。
     pub fn bench(&mut self, count: u16) -> EchoQuery<'_> {
         EchoQuery { rid: &mut self.rid, op: BENCH, value: count }
+    }
+
+    pub fn raw(&mut self, action: Raw) -> EchoQuery<'_> {
+        EchoQuery { rid: &mut self.rid, op: RAW, value: action as u16 }
     }
 
     pub fn stats(&mut self) -> StatsQuery<'_> {

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
-use trobot_protocol::device::discovery::{Board, Channel, Direction, FieldKey};
+use trobot_protocol::device::discovery::{Board, Channel, Direction, FieldKey, RAW_ID};
 use trobot_protocol::ipc::{self, Frame, Mode, Operation};
 use Operation::*;
 
@@ -88,20 +88,23 @@ impl Client {
         number
     }
 
-    pub fn confirm(&mut self, ch: &Channel, status: u16) {
-        let Some(i) = self.handles.iter().position(|h| h.role == Role::Tx && h.id == ch.id) else {
+    pub fn confirm(&mut self, role: Role, id: u16, status: u16) {
+        let Some(i) = self.handles.iter().position(|h| h.role == role && h.id == id) else {
             return;
         };
         let h = &mut self.handles[i];
         let handle = h.number;
+        let size = h.size;
         let request = std::mem::take(&mut h.waiting);
         if status != 0 && request == 0 {
             h.id = 0;
         } else if status != 0 {
             self.handles.swap_remove(i);
-            self.reply(request, SubscribeError(status));
+            let error = if role == Role::Writer { AcquireError(status) } else { SubscribeError(status) };
+            self.reply(request, error);
         } else if request != 0 {
-            self.reply(request, Subscribed { handle, size: ch.size });
+            let ack = if role == Role::Writer { Acquired { handle, size } } else { Subscribed { handle, size } };
+            self.reply(request, ack);
         }
     }
 
@@ -185,13 +188,13 @@ impl Client {
     pub fn offline(&mut self, generation: u32) {
         self.discard(None);
         self.fail_tx_queries(super::OFFLINE);
-        self.handles.retain(|h| h.role != Role::Writer);
         let mut i = 0;
         while i < self.handles.len() {
-            let request = self.handles[i].waiting;
-            if request != 0 {
+            let h = &self.handles[i];
+            if h.waiting != 0 {
+                self.confirm(h.role, h.id, super::OFFLINE);
+            } else if h.role == Role::Writer {
                 self.handles.swap_remove(i);
-                self.reply(request, SubscribeError(super::OFFLINE));
             } else {
                 i += 1;
             }
@@ -210,6 +213,10 @@ impl Client {
         // 先确认的通道可能立即发样本。与正常输出共享预算，等 STATE 后再交付。
         self.restoring = Some(VecDeque::new());
         for h in &mut self.handles {
+            if h.name.is_empty() {
+                h.id = if board.raw_available() && h.size == board.max_payload { RAW_ID } else { 0 };
+                continue;
+            }
             let dir = if h.role == Role::Tx { Direction::Tx } else { Direction::Rx };
             // ID 从 1 开始。暂时标记未匹配项，恢复中断后可用原句柄再匹配。
             h.id = board.channel(dir, &h.name, h.size).map_or(0, |ch| ch.id);

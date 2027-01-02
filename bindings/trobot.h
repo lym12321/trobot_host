@@ -17,7 +17,8 @@ enum {
     TROBOT_OFFLINE = 5, TROBOT_SIZE = 6, TROBOT_STALE = 7, TROBOT_NO_SCHEMA = 8,
     TROBOT_LIMIT = 9, TROBOT_IO = 10,
     TROBOT_AGAIN = -1, TROBOT_INVALIDATED = -2, TROBOT_DISCONNECTED = -3,
-    TROBOT_PROTOCOL = -4, TROBOT_INTERNAL = -5
+    TROBOT_PROTOCOL = -4, TROBOT_INTERNAL = -5,
+    TROBOT_RAW_UNSUPPORTED = -6, TROBOT_NO_RECEIVER = -7
 };
 
 enum { TROBOT_TX = 0, TROBOT_RX = 1 };
@@ -72,6 +73,12 @@ int trobot_get_stats(const trobot_board *board, trobot_stats *out);
 int trobot_poll_event(const trobot_board *board, trobot_event *out);
 // 返回 0 号表示有事件，其他标识由带 watch 的订阅提供。等待不消费样本。
 int trobot_wait_ready(const trobot_board *board, uint32_t timeout_ms, size_t *ready);
+
+// 每次传一条非空消息。首次读写自动订阅，写入等到指令离开设备队列才返回。
+enum { TROBOT_MAX_PAYLOAD = 2044 };
+int trobot_write(const trobot_board *board, const uint8_t *data, size_t size, uint32_t *request);
+// capacity 至少 TROBOT_MAX_PAYLOAD，size 返回实际字节数。订阅成功后计时，超时返回 TROBOT_AGAIN。
+int trobot_read(const trobot_board *board, uint8_t *data, size_t capacity, size_t *size, uint32_t timeout_ms);
 
 // 方向从板端看。TX 订阅板端发布，RX 观察已入队的指令。size 为精确字节数。
 // depth 为保留的最近帧数，至少为 1。传入非空 watch 注册到该 Board 的就绪队列。

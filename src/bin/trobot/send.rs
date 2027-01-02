@@ -2,14 +2,21 @@ use super::Result;
 use std::collections::HashMap;
 use trobot_protocol::device::discovery::{Channel, Field, FieldType};
 
+pub fn hex(text: &str) -> Result<Vec<u8>> {
+    if text.is_empty() || text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected pairs of hex digits, e.g. 0100ff".into());
+    }
+    (0..text.len()).step_by(2)
+        .map(|i| Ok(u8::from_str_radix(&text[i..i + 2], 16)?)).collect()
+}
+
 pub fn encode(ch: &Channel, args: &[&str], schema: impl FnOnce() -> Result<Vec<Field>>) -> Result<Vec<u8>> {
     let size = usize::from(ch.size);
-    if let ["--raw", hex] = args {
-        if hex.len() != 2 * size || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if let ["--raw", text] = args {
+        if text.len() != 2 * size {
             return Err(format!("{} expects {size} bytes as {} hex digits", ch.name, 2 * size).into());
         }
-        return (0..hex.len()).step_by(2)
-            .map(|i| Ok(u8::from_str_radix(&hex[i..i + 2], 16)?)).collect();
+        return hex(text);
     }
 
     let mut values = HashMap::new();

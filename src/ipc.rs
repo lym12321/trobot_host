@@ -9,6 +9,7 @@ pub const NOT_FOUND: u16 = 2;
 pub const AMBIGUOUS: u16 = 3;
 pub const BUSY: u16 = 4;
 pub const OFFLINE: u16 = 5;
+pub const SIZE: u16 = 6;
 pub const STALE: u16 = 7;
 pub const NO_SCHEMA: u16 = 8;
 pub const IO: u16 = 10;
@@ -77,9 +78,11 @@ pub enum Operation<'a> {
     OpenName(&'a str),
     OpenUid(&'a [u8; 12]),
     Subscribe { name: &'a str, mode: Mode },
+    SubscribeBytes,
     Observe { name: &'a str, mode: Mode },
     RecordRx(&'a str),
     Acquire(&'a str),
+    AcquireBytes,
     Close(u32),
     Write { generation: u32, handle: u32, data: &'a [u8] },
     Stats,
@@ -273,8 +276,10 @@ impl<'a> Frame<'a> {
             OpenName(name) if valid_name(name) => (OPEN, 0, 2 + name.len()),
             OpenUid(_) => (OPEN, 0, 13),
             Subscribe { name, .. } if valid_name(name) => (SUBSCRIBE, 0, 2 + name.len()),
+            SubscribeBytes => (SUBSCRIBE, 0, 0),
             Observe { name, .. } | RecordRx(name) if valid_name(name) => (OBSERVE, 0, 2 + name.len()),
             Acquire(name) if valid_name(name) => (ACQUIRE, 0, 1 + name.len()),
+            AcquireBytes => (ACQUIRE, 0, 0),
             Close(_) => (CLOSE, 0, 4),
             Stats => (STATS, 0, 0),
             StatsAfter(_) => (STATS, 0, 8),
@@ -409,7 +414,7 @@ impl<'a> Frame<'a> {
                 out.extend(request.to_le_bytes());
                 out.extend(writer.to_le_bytes());
             }
-            List | ListError(_) | ChannelError(_) | CatalogError(_) | SchemaError(_)
+            List | SubscribeBytes | AcquireBytes | ListError(_) | ChannelError(_) | CatalogError(_) | SchemaError(_)
             | Closed | Written | Stats | OpenError(_) | SubscribeError(_) | ObserveError(_)
             | AcquireError(_) | CloseError(_) | WriteError(_) | StatsError(_) => {}
         }
@@ -476,6 +481,8 @@ impl<'a> Frame<'a> {
             }
             (OPEN, [0, text @ ..]) => OpenName(name(text)?),
             (OPEN, [1, uid @ ..]) => OpenUid(uid.try_into().map_err(|_| Error::Body)?),
+            (SUBSCRIBE, []) => SubscribeBytes,
+            (ACQUIRE, []) => AcquireBytes,
             (OBSERVE, [text @ .., 2]) => RecordRx(name(text)?),
             (SUBSCRIBE | OBSERVE, [text @ .., mode]) => {
                 let name = name(text)?;

@@ -57,7 +57,7 @@ Linux 上每个需要访问板子的进程通过 SDK 打开设备。同一进程
 
 ### ROS 2 模拟底盘
 
-在 Linux 上进入已添加 Bridge 的 TRobot 根目录，编译并启动模拟底盘。
+在 Linux 上进入 TRobot 根目录，编译并启动模拟底盘。
 
 ```sh
 mkdir -p tmp
@@ -100,14 +100,16 @@ g++ -std=c++23 -Os -Icomponents/bridge/include -Icomponents/bridge/internal \
 | 01 LIST | 空或 01 | count:u16，重复 uid:12B + name:str + flags:u8 |
 | 02 OPEN | kind:u8，0 后跟 name:str，1 后跟 uid:12B | uid:12B, generation:u32 |
 | 03 CHANNEL | dir:u8, name:str | generation:u32, id:u16, size:u16 |
-| 04 SUBSCRIBE | name:str, mode:u8，0 queue，1 latest | handle:u32, size:u16 |
+| 04 SUBSCRIBE | name:str, mode:u8，0 queue，1 latest，或空请求体订阅原始字节 | handle:u32, size:u16 |
 | 05 OBSERVE | name:str, mode:u8，0 queue，1 latest，2 录制入队与写失败 | 同 SUBSCRIBE |
-| 06 ACQUIRE | name:str | handle:u32, size:u16 |
+| 06 ACQUIRE | name:str，或空请求体申请原始字节写权限 | handle:u32, size:u16 |
 | 07 CLOSE | handle:u32 | 空，按句柄释放订阅、观察或 Writer |
 | 08 WRITE | generation:u32, handle:u32, bytes | 空，已进入 daemon 设备队列 |
 | 09 SCHEMA | dir:u8, name:str, index:u16 | 原始 SCHEMA 成功响应体 |
 | 0a STATS | 空或 queued_ns:u64，指定时等到该时刻及之前的指令离开设备写队列 | 设备 STATS 后附本连接 queue_drop、latest_overwrite、write_failed 三个 u64 |
 | 0b CATALOG | dir:u8, id:u16 | 设备 CHANNELS 成功响应体，越界返回 NOT_FOUND |
+
+原始字节句柄的 size 是本次会话的消息上限。每条 WRITE 或 DATA 携带一条非空消息，订阅按 queue 交付。初次订阅和申请写权限分别等待设备 RAW 确认。旧服务或不支持 RAW 的设备返回 INVALID，板端缺少接收回调时 ACQUIRE 返回 NOT_FOUND。
 
 操作码按十六进制。除 LIST、OPEN 外先绑定。单连接的同名同类句柄只创建一次，SDK 负责进程内复用。句柄在连接内不复用，代数在 daemon 生命周期内递增。目录从 1 枚举到 NOT_FOUND。状态码依次为 0 OK、1 INVALID、2 NOT_FOUND、3 AMBIGUOUS、4 BUSY、5 OFFLINE、6 SIZE、7 STALE、8 NO_SCHEMA、9 LIMIT、10 IO。状态与数据按连接内传输顺序生效。
 
@@ -189,7 +191,9 @@ fn main() -> trobot::Result<()> {
 
 收到订阅确认后，若 daemon 发来的 DATA 长度与句柄不符，SDK 终止连接，读操作返回 `Error::Protocol`。即使确认和错误帧紧邻到达，已确认的订阅也会先返回句柄。
 
-运行时才知道尺寸的客户端用 `raw_subscription(dir, name, size, depth)` 和 `raw_publisher(name, size)`。用 `publish(data, generation)` 传入编码前的会话编号。读回的 `RawSample` 持有共享字节，写入时校验整帧长度。
+变长消息用 `board.write(b"hello").await?` 和 `board.read().await?`。首次读写会订阅板端消息，直到 Board 释放。每次读取一条 `Arc<[u8]>`，由一个读者按顺序消费。写入先接通返回路径，再申请临时写权限，等消息离开设备队列后返回请求号。
+
+运行时才知道通道尺寸的客户端用 `raw_subscription(dir, name, size, depth)` 和 `raw_publisher(name, size)`。用 `publish(data, generation)` 传入编码前的会话编号。读回的 `RawSample` 持有共享字节，写入时校验整帧长度。
 
 用 `raw_receiver(dir, name, size, mode)` 选择 IPC 模式。`Queue` 满时丢新，`Latest` 覆盖未读值。同一连接的同一通道须使用相同 IPC 模式和长度策略，按深度订阅及 `follow` 使用 `Queue`。`read_schema` 的回调接收单个字段的原始响应体，整张表校验成功后才可用于解释样本。同步调用可用 `block_on`。Linux 的 [C ABI、C++20 和 Python 绑定](../bindings/README.md) 共用同一个 SDK。
 

@@ -15,6 +15,8 @@ TX, RX = 0, 1
 WENT_OFFLINE, ONLINE, WRITE_FAILED = 0, 1, 2
 NOT_FOUND, BUSY, OFFLINE, SIZE, STALE = 2, 4, 5, 6, 7
 INVALIDATED, DISCONNECTED = -2, -3
+RAW_UNSUPPORTED, NO_RECEIVER = -6, -7
+_MAX_PAYLOAD = 2044
 _AGAIN = -1
 
 # 顺序与 trobot.h 中从 1 开始的字段类型一致。
@@ -87,6 +89,9 @@ _lib.trobot_schema.argtypes = [
 _lib.trobot_get_stats.argtypes = [_handle, c.POINTER(Stats)]
 _lib.trobot_poll_event.argtypes = [_handle, c.POINTER(Event)]
 _lib.trobot_wait_ready.argtypes = [_handle, c.c_uint32, c.POINTER(c.c_size_t)]
+if hasattr(_lib, "trobot_read"):
+    _lib.trobot_read.argtypes = [_handle, c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t), c.c_uint32]
+    _lib.trobot_write.argtypes = [_handle, c.c_char_p, c.c_size_t, c.POINTER(c.c_uint32)]
 _lib.trobot_subscription_open.argtypes = [
     _handle, c.c_int, c.c_char_p, c.c_size_t, c.c_size_t, c.POINTER(c.c_size_t), _out,
 ]
@@ -418,6 +423,7 @@ class Board(_Handle):
         self._callbacks = {}
         self._on_connect = self._on_disconnect = self._on_write_failed = None
         self._spinning = Lock()
+        self._reading = Lock()
         self._waiting = Condition(self._lock)
         self._waiters = 0
         self._closing = False
@@ -577,6 +583,39 @@ class Board(_Handle):
             for reader in list(self._channels):
                 if isinstance(reader, Subscription) and reader._direction == TX and reader._name == name:
                     reader.close()
+
+    def read(self, timeout=None):
+        """按到达顺序读取一条原始消息，超时返回 None。"""
+        self._guard()
+        deadline = _deadline(timeout)
+        if not self._reading.acquire(blocking=False):
+            raise RuntimeError("another read is pending on this board")
+        try:
+            data = c.create_string_buffer(_MAX_PAYLOAD)
+            size = c.c_size_t()
+            while not self._closing:
+                status = self._wait(_lib.trobot_read, data, len(data), c.byref(size), _wait_ms(deadline))
+                if status is None:
+                    break
+                if status == _AGAIN:
+                    if deadline is not None and monotonic() >= deadline:
+                        return None
+                    continue
+                _check(status)
+                return data[:size.value]
+            raise ValueError("closed board")
+        finally:
+            self._reading.release()
+
+    def write(self, data):
+        """发送一条原始消息，先订阅回包，返回请求号。"""
+        data = data if isinstance(data, bytes) else memoryview(data).tobytes()
+        request = c.c_uint32()
+        status = self._call(_lib.trobot_write, data, len(data), c.byref(request))
+        if status == SIZE:
+            raise Error(SIZE, f"got {len(data)} bytes, expected 1–2044 on USB Bulk or 1–480 on CDC/UART")
+        _check(status)
+        return request.value
 
     def recv(self, name, *, timeout=None):
         """按通道复用深度为 1 的订阅。timeout 以秒计，0 立即检查。"""

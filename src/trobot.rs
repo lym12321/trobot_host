@@ -7,7 +7,7 @@ use crate::ipc::{self, Operation as Op};
 use session::{Handle, Reply, Role, Session, Shared};
 use std::future::poll_fn;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 pub use crate::device::discovery::{Channel, Direction, Field, FieldType};
@@ -40,6 +40,8 @@ pub enum Error {
     Invalidated,
     Disconnected,
     Limit,
+    RawUnsupported,
+    NoReceiver,
 }
 
 impl std::fmt::Display for Error {
@@ -47,6 +49,10 @@ impl std::fmt::Display for Error {
         match self {
             Self::Offline => f.write_str("device offline"),
             Self::Disconnected => f.write_str("trobotd disconnected"),
+            Self::RawUnsupported => f.write_str("raw messages require an updated trobotd and Bridge firmware"),
+            Self::NoReceiver => f.write_str("board has no bridge::on_receive callback"),
+            Self::Status(ipc::SIZE) => f.write_str("payload size is outside the link limit"),
+            Self::Status(ipc::BUSY) => f.write_str("channel busy"),
             Self::Status(ipc::STALE) => f.write_str("device session changed"),
             Self::Status(ipc::AMBIGUOUS) => {
                 f.write_str("ambiguous board name, use the UID from trobot list")
@@ -202,6 +208,7 @@ pub use crate::wire;
 pub struct Board {
     session: Shared,
     uid: [u8; 12],
+    bytes: Mutex<Option<Handle>>,
 }
 
 pub async fn list() -> Result<Vec<Device>> {
@@ -247,7 +254,7 @@ impl Board {
         if matches!(op, Op::OpenUid(expected) if *expected != uid) {
             return Err(Error::Protocol);
         }
-        Ok(Self { session, uid })
+        Ok(Self { session, uid, bytes: Mutex::default() })
     }
 
     pub fn uid(&self) -> [u8; 12] {
@@ -418,14 +425,48 @@ impl Board {
 
     /// 单次写入。只在编码时的会话提交，等指令离开设备队列再释放写权限。
     pub async fn send_once(&self, name: &str, data: &[u8], generation: u32) -> Result<u32> {
-        let mut writer = self.raw_publisher(name, data.len()).await?;
-        let request = writer.publish(data, generation).await?;
+        let writer = Handle::bind(&self.session, Role::Writer, name, Mode::Queue, data.len()).await?;
+        self.write_once(writer, data, generation).await
+    }
+
+    async fn write_once(&self, mut writer: Handle, data: &[u8], generation: u32) -> Result<u32> {
+        let request = writer.write(data, generation).await?;
         self.stats_after(u64::MAX).await?;
         if self.generation()? != generation {
             return Err(Error::Status(ipc::STALE));
         }
         writer.close().await?;
         Ok(request)
+    }
+
+    /// 先接好返回路径。收到订阅确认时，第一条回复可能已经在队列中。
+    pub async fn listen(&self) -> Result<()> {
+        if self.bytes.lock().unwrap().as_ref().is_some_and(|h| !h.is_invalidated()) {
+            return Ok(());
+        }
+        let reader = Handle::bytes(&self.session, Role::Bytes).await?;
+        let mut slot = self.bytes.lock().unwrap();
+        if slot.as_ref().is_none_or(Handle::is_invalidated) {
+            *slot = Some(reader);
+        }
+        Ok(())
+    }
+
+    /// 每次返回一条完整消息。同一 Board 由一个读者依次读取。
+    pub async fn read(&self) -> Result<Arc<[u8]>> {
+        self.listen().await?;
+        let sample = poll_fn(|cx| self.bytes.lock().unwrap().as_mut().unwrap().poll_sample(cx)).await?;
+        Ok(sample.ok_or(Error::Invalidated)?.data)
+    }
+
+    pub async fn write(&self, data: &[u8]) -> Result<u32> {
+        let generation = self.generation()?;
+        if data.is_empty() || data.len() > crate::device::USB_LIMIT {
+            return Err(Error::Status(ipc::SIZE));
+        }
+        self.listen().await?;
+        let writer = Handle::bytes(&self.session, Role::ByteWriter).await?;
+        self.write_once(writer, data, generation).await
     }
 
     /// 独立录制 RX 入队样本。断线时保留未读样本，失败通知先于离线事件到达。

@@ -67,9 +67,15 @@ pub(super) enum Role {
     Observer,
     Recorder,
     Writer,
+    Bytes,
+    ByteWriter,
 }
 
 impl Role {
+    fn writer(self) -> bool {
+        matches!(self, Self::Writer | Self::ByteWriter)
+    }
+
     pub fn reader(dir: super::Direction) -> Self {
         match dir {
             super::Direction::Tx => Self::Tx,
@@ -83,6 +89,8 @@ impl Role {
             Self::Observer => Op::Observe { name, mode },
             Self::Recorder => Op::RecordRx(name),
             Self::Writer => Op::Acquire(name),
+            Self::Bytes => Op::SubscribeBytes,
+            Self::ByteWriter => Op::AcquireBytes,
         }
     }
 }
@@ -163,7 +171,8 @@ impl Binding {
         &mut self, generation: u32, host_mono_ns: u64, data: &[u8], ready: &mut Ready, wake: &mut Vec<Waker>,
     ) {
         let sample = Sample { generation, host_mono_ns, data: Arc::<[u8]>::from(data) };
-        let limit = DATA_BUDGET / (size_of_val(&sample) + data.len());
+        // 变长消息按本轮上限预算，短帧不能把长帧的队列预算放大。
+        let limit = DATA_BUDGET / (size_of_val(&sample) + self.size);
         for (&id, user) in &mut self.users {
             if user.queue.is_empty() && user.watched {
                 ready.push(id, wake);
@@ -650,7 +659,12 @@ impl Session {
                 if self.state.online && self.state.generation == generation {
                     for binding in self.bindings.values_mut() {
                         if binding.bound == Some(Ok(handle)) {
-                            if binding.role == Role::Writer || data.len() != binding.size {
+                            let valid = match binding.role {
+                                Role::Bytes => data.len() <= binding.size,
+                                Role::Writer | Role::ByteWriter => false,
+                                _ => data.len() == binding.size,
+                            };
+                            if !valid {
                                 return Err(Error::Protocol);
                             }
                             binding.deliver(generation, host_mono_ns, data, &mut self.ready, wake);
@@ -670,7 +684,7 @@ impl Session {
                 } else {
                     for binding in self.bindings.values_mut() {
                         // 尚未确认的 ACQUIRE 仍要接收对应的回复。
-                        if binding.role == Role::Writer && matches!(binding.bound, Some(Ok(_))) {
+                        if binding.role.writer() && matches!(binding.bound, Some(Ok(_))) {
                             binding.finish(Err(Error::Offline), &mut self.ready, wake);
                         } else if binding.role != Role::Recorder {
                             for (&id, user) in &mut binding.users {
@@ -686,7 +700,7 @@ impl Session {
             }
             Op::Invalidated(handle) => {
                 for binding in self.bindings.values_mut() {
-                    if binding.role != Role::Writer && binding.bound == Some(Ok(handle)) {
+                    if !binding.role.writer() && binding.bound == Some(Ok(handle)) {
                         // daemon 只报告旧句柄失效。重新按名称申请才能区分迟到和尺寸变化。
                         binding.bound = None;
                         self.schedule_retry();
@@ -756,6 +770,14 @@ pub(super) struct Handle {
 }
 
 impl Handle {
+    pub async fn bytes(session: &Shared, role: Role) -> Result<Self> {
+        match Self::open(session, role, "", Mode::Queue, None, 0).await {
+            Err(Error::Status(ipc::INVALID)) => Err(Error::RawUnsupported),
+            Err(Error::Status(ipc::NOT_FOUND)) if role == Role::ByteWriter => Err(Error::NoReceiver),
+            result => result,
+        }
+    }
+
     pub async fn bind(
         session: &Shared, role: Role, name: &str, mode: Mode, expected: usize,
     ) -> Result<Self> {
@@ -814,7 +836,7 @@ impl Handle {
         };
         let actual = poll_fn(|cx| {
             let mut s = session.lock().unwrap();
-            if role == Role::Writer && s.generation()? != generation {
+            if role.writer() && s.generation()? != generation {
                 return Poll::Ready(Err(Error::Offline));
             }
             let pending = s.pending.contains_key(&handle.key);
@@ -913,11 +935,14 @@ impl Handle {
                 let binding = &s.bindings[&writer.key];
                 match binding.bound.ok_or(Error::Offline)? {
                     Ok(handle) => {
+                        if binding.role == Role::ByteWriter && data.len() > binding.size {
+                            return Err(Error::Size { expected: binding.size, actual: data.len() });
+                        }
                         let generation = expected.wrapping_sub(s.generation_offset);
                         s.issue(Op::Write { generation, handle, data }, Arc::downgrade(&answer))?;
                         break;
                     }
-                    Err(Error::Offline) if renewed.is_none() => binding.name.clone(),
+                    Err(Error::Offline) if binding.role == Role::Writer && renewed.is_none() => binding.name.clone(),
                     Err(error) => return Err(error),
                 }
             };
@@ -974,6 +999,38 @@ mod tests {
         let frame = Frame { request, op };
         let opcode = frame.encode().unwrap()[5];
         shared.lock().unwrap().dispatch(frame, opcode, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn raw_write_keeps_immediate_replies_in_order() {
+        let (shared, rx) = connected();
+        let board = crate::trobot::Board { session: shared.clone(), uid: [0; 12], bytes: Mutex::default() };
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut write = Box::pin(board.write(&[0, 255]));
+        let mut next = |expected| {
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            let bytes = rx.try_recv().unwrap();
+            let frame = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap();
+            assert_eq!(frame.op, expected);
+            frame.request
+        };
+        deliver(&shared, next(Op::SubscribeBytes), Op::Subscribed { handle: 7, size: 480 });
+        deliver(&shared, next(Op::AcquireBytes), Op::Acquired { handle: 8, size: 480 });
+        let request = next(Op::Write { generation: 1, handle: 8, data: &[0, 255] });
+        deliver(&shared, request, Op::Written);
+        for data in [&[0][..], &[1, 0, 2][..]] {
+            deliver(&shared, 0, Op::Data { generation: 1, handle: 7, host_mono_ns: 1, data });
+        }
+        deliver(&shared, next(Op::StatsAfter(u64::MAX)), Op::Counters {
+            device: &[0; 32], queue_drop: 0, latest_overwrite: 0, write_failed: 0,
+        });
+        deliver(&shared, next(Op::Close(8)), Op::Closed);
+        assert_eq!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(request)));
+        for expected in [&[0][..], &[1, 0, 2][..]] {
+            let Poll::Ready(Ok(data)) = Box::pin(board.read()).as_mut().poll(&mut cx) else { panic!() };
+            assert_eq!(&*data, expected);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

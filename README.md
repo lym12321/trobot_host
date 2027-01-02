@@ -31,6 +31,8 @@ trobot channels --schema
 
 ## 收发数据
 
+板端用 `bridge::on_receive` 接收字节，用 `bridge::write` 发送。通过 `trobotd` 调试时，在一个终端运行 `trobot read`，另一个终端运行 `trobot write 0100ff`。每行是一条十六进制消息。直连时，`trobot --usb write 0100ff` 会同时打印板端在退订前发出的消息。
+
 以底盘为例，板端通过 `drive`（TX）发布轮速，通过 `cmd`（RX）接收速度指令。使用时按通道列表替换名称和字段。
 
 | 用途 | 命令 |
@@ -60,6 +62,8 @@ with trobot.Board() as board:
 ```
 
 `recv()` 首次读取时订阅，之后每次取最新的未读帧。用 `board.unsubscribe("drive")` 停止接收。
+
+收发变长消息用 `board.write(b"hello")` 和 `board.read(timeout=1)`。每次读取一条 `bytes`，超时返回 `None`。
 
 板子上线后才创建通道时，先用 `board.wait_channel("drive", timeout=5)` 等待，超时返回 `False`。
 
