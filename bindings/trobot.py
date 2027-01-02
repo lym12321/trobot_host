@@ -584,12 +584,11 @@ class Board(_Handle):
                 if isinstance(reader, Subscription) and reader._direction == TX and reader._name == name:
                     reader.close()
 
-    def read(self, timeout=None):
-        """按到达顺序读取一条原始消息，超时返回 None。"""
+    def _recv_raw(self, timeout):
         self._guard()
         deadline = _deadline(timeout)
         if not self._reading.acquire(blocking=False):
-            raise RuntimeError("another read is pending on this board")
+            raise RuntimeError("another raw recv() is pending on this board")
         try:
             data = c.create_string_buffer(_MAX_PAYLOAD)
             size = c.c_size_t()
@@ -607,8 +606,7 @@ class Board(_Handle):
         finally:
             self._reading.release()
 
-    def write(self, data):
-        """发送一条原始消息，先订阅回包，返回请求号。"""
+    def _send_raw(self, data):
         data = data if isinstance(data, bytes) else memoryview(data).tobytes()
         request = c.c_uint32()
         status = self._call(_lib.trobot_write, data, len(data), c.byref(request))
@@ -617,8 +615,10 @@ class Board(_Handle):
         _check(status)
         return request.value
 
-    def recv(self, name, *, timeout=None):
-        """按通道复用深度为 1 的订阅。timeout 以秒计，0 立即检查。"""
+    def recv(self, name=None, *, timeout=None):
+        """按顺序取一条 bytes，指定通道时取最新未读帧。timeout 以秒计，超时返回 None。"""
+        if name is None:
+            return self._recv_raw(timeout)
         with self._guard():
             reader = self._readers.get(name)
             if reader is None:
@@ -626,8 +626,13 @@ class Board(_Handle):
                 self._readers[name] = reader
         return reader.recv(timeout=timeout)
 
-    def send(self, name, /, *args, **fields):
-        """发送一次，等指令离开 trobotd 的设备队列后返回请求号。"""
+    def send(self, name_or_data, /, *args, **fields):
+        """send(data) 直接发字节，send(name, ...) 向具名通道发字段或整帧字节。返回请求号。"""
+        if not isinstance(name_or_data, str):
+            if args or fields:
+                raise TypeError("send(data) takes a single byte buffer, use send(name, ...) for a channel")
+            return self._send_raw(name_or_data)
+        name = name_or_data
         schema = self._schema(RX, name)
         data = schema.encode(args, fields)
         request = c.c_uint32()

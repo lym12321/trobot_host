@@ -60,15 +60,15 @@ with trobot.Board() as board:
 
 ### 变长消息
 
-板端用 `bridge::on_receive` 接收，用 `bridge::write` 发送。上位机直接传字节。
+板端用 `bridge::on_receive` 接收，用 `bridge::send` 发送。Python 直接传字节，首参为字符串时按通道名处理。
 
 ```python
 with trobot.Board() as board:
-    board.write(b"hello\x00")
-    print(board.read(timeout=1))
+    board.send(b"hello\x00")
+    print(board.recv(timeout=1))
 ```
 
-首次读写自动订阅，写入前就能接收回包。`read()` 按到达顺序取一条 `bytes`，超时返回 `None`。同一块板的所有读者共享板端发出的消息。队列满时丢新消息，断线时清掉未读消息，重连后恢复订阅。
+首次收发自动订阅，发送前就能接收回包。`board.recv()` 按到达顺序取一条 `bytes`，超时返回 `None`。同一块板的所有读者共享板端发出的消息。队列满时丢新消息，断线时清掉未读消息，重连后恢复订阅。
 
 每条消息至少 1 B，USB Bulk 最多 2044 B，CDC 和 UART 最多 480 B。板端缺少接收回调时写入报 `NO_RECEIVER`。遇到 `RAW_UNSUPPORTED` 时更新 Bridge 固件和 `trobotd`。
 
@@ -104,7 +104,7 @@ with trobot.Board("chassis", timeout=5) as board:
 
 `wait_channel` 默认等 TX，指定 `direction="rx"` 可等 RX。省略超时会持续等待，传 0 只查一次。通道就绪返回 `True`，超时返回 `False`。
 
-断线后，已有订阅和回调自动等待原 UID、方向和名称对应的通道，其他通道继续收帧。按字段名读取时自动刷新字段表。长度改变会报 `trobot.INVALIDATED` 并关闭旧订阅。下次 `board.recv()` 重新查找通道，显式订阅需重新创建。
+断线后，已有订阅和回调自动等待原 UID、方向和名称对应的通道，其他通道继续收帧。按字段名读取时自动刷新字段表。长度改变会报 `trobot.INVALIDATED` 并关闭旧订阅。下次 `board.recv(name)` 重新查找通道，显式订阅需重新创建。
 
 恢复后可继续用原来的发布者。收到新反馈后再调用 `publish()`，这时才重新申请写权限。旧指令不会重发。
 
