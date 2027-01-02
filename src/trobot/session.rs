@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DATA_BUDGET: usize = 256 * 1024;
 const CONTROL_LIMIT: usize = 256;
@@ -18,6 +18,7 @@ type Packet = Sample<Arc<[u8]>>;
 pub(super) type Shared = Arc<Mutex<Session>>;
 
 pub(super) enum Reply {
+    Retry,
     Devices(Vec<Device>),
     Opened([u8; 12]),
     Channel { generation: u32, id: u16, size: u16 },
@@ -39,9 +40,9 @@ struct Pending {
     answer: Weak<Mutex<Answer>>,
 }
 
-impl Pending {
-    fn finish(self, result: Result<Reply>, wake: &mut Vec<Waker>) {
-        if let Some(answer) = self.answer.upgrade() {
+impl Answer {
+    fn finish(target: Weak<Mutex<Self>>, result: Result<Reply>, wake: &mut Vec<Waker>) {
+        if let Some(answer) = target.upgrade() {
             let mut answer = answer.lock().unwrap();
             answer.result = Some(result);
             wake.extend(answer.waker.take());
@@ -137,6 +138,7 @@ struct Binding {
     role: Role,
     name: String,
     mode: Mode,
+    follow_size: bool,
     size: usize,
     bound: Option<Result<u32>>,
     users: HashMap<usize, User>,
@@ -195,6 +197,8 @@ pub(super) struct Session {
     next_request: u32,
     next_user: usize,
     pending: HashMap<u32, Pending>,
+    retry_at: Option<Instant>,
+    waiters: Vec<Weak<Mutex<Answer>>>,
     // 用首次绑定的请求号索引，ACK 到达前同名请求也能共用。
     bindings: HashMap<u32, Binding>,
 }
@@ -216,7 +220,8 @@ impl Session {
 
     pub fn connect() -> Result<Shared> {
         let path = ipc::socket_path().map_err(|e| Error::Io(e.kind()))?;
-        let (tx, mut rx) = mpsc::sync_channel(CONTROL_LIMIT);
+        // 在途请求各占一项，另留一项给定时唤醒。
+        let (tx, mut rx) = mpsc::sync_channel(CONTROL_LIMIT + 1);
         let session = Self::new(tx);
         // 工作线程只持弱引用，最后一个 Board 或句柄离开时立即关闭 socket。
         let weak = Arc::downgrade(&session);
@@ -244,13 +249,10 @@ impl Session {
 
                 // 每条连接独占发送队列。写失败只唤醒读线程，由读线程统一处理断线。
                 let writer = socket.clone();
+                let session = weak.clone();
                 if let Err(e) = thread::Builder::new().spawn(move || {
-                    for bytes in &rx {
-                        if (&*writer).write_all(&bytes).is_err() {
-                            let _ = writer.shutdown(Shutdown::Both);
-                            break;
-                        }
-                    }
+                    Self::write(&session, &writer, rx);
+                    let _ = writer.shutdown(Shutdown::Both);
                 }) {
                     return Self::stop(&weak, Error::Io(e.kind()));
                 }
@@ -269,6 +271,97 @@ impl Session {
             }
         }).map_err(|e| Error::Io(e.kind()))?;
         Ok(session)
+    }
+
+    // 复用发送线程的阻塞等待。没有待恢复通道时不设定时器。
+    fn write(weak: &Weak<Mutex<Self>>, socket: &Arc<UnixStream>, rx: mpsc::Receiver<Vec<u8>>) {
+        let mut deadline: Option<Instant> = None;
+        loop {
+            let bytes = match deadline {
+                None => match rx.recv() {
+                    Ok(bytes) => bytes,
+                    Err(_) => return,
+                },
+                Some(at) if at <= Instant::now() => Vec::new(),
+                Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(bytes) => bytes,
+                    Err(mpsc::RecvTimeoutError::Timeout) => Vec::new(),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                },
+            };
+            if !bytes.is_empty() {
+                if socket.as_ref().write_all(&bytes).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let mut wake = Vec::new();
+            deadline = {
+                let Some(shared) = weak.upgrade() else { return };
+                let mut s = shared.lock().unwrap();
+                if !s.socket.as_ref().is_some_and(|active| Arc::ptr_eq(active, socket)) {
+                    return;
+                }
+                if s.retry_at.is_some_and(|at| at <= Instant::now()) {
+                    s.retry_at = None;
+                    if s.restore().is_err() {
+                        return;
+                    }
+                    s.wake_waiters(&mut wake);
+                }
+                s.retry_at
+            };
+            for waker in wake {
+                waker.wake();
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self) {
+        if self.state.online && self.retry_at.is_none() {
+            self.retry_at = Some(Instant::now() + RETRY);
+            // 空消息只唤醒发送线程。队列满时已有唤醒消息在途。
+            let _ = self.tx.as_ref().unwrap().try_send(Vec::new());
+        }
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        for (&request, binding) in &self.bindings {
+            if binding.bound.is_some() || binding.size == 0 || self.pending.contains_key(&request) {
+                continue;
+            }
+            let op = binding.role.bind(&binding.name, binding.mode);
+            let pending = match self.enqueue(Frame { request, op }, Weak::new()) {
+                Err(Error::Limit) => {
+                    self.schedule_retry();
+                    break;
+                }
+                result => result?,
+            };
+            self.pending.insert(request, pending);
+        }
+        Ok(())
+    }
+
+    fn wake_waiters(&mut self, wake: &mut Vec<Waker>) {
+        for answer in self.waiters.drain(..) {
+            Answer::finish(answer, Ok(Reply::Retry), wake);
+        }
+    }
+
+    pub async fn wait_retry(shared: &Shared) -> Result<()> {
+        let answer = Arc::default();
+        {
+            let mut s = shared.lock().unwrap();
+            s.state()?;
+            s.waiters.retain(|w| w.strong_count() != 0);
+            if s.waiters.len() >= CONTROL_LIMIT {
+                return Err(Error::Limit);
+            }
+            s.waiters.push(Arc::downgrade(&answer));
+            s.schedule_retry();
+        }
+        wait(answer).await.map(|_| ())
     }
 
     fn read(weak: &Weak<Mutex<Self>>, socket: &UnixStream) -> Error {
@@ -322,7 +415,7 @@ impl Session {
             self.notify(Op::State { generation, online: false }, wake)?;
         }
         for (_, pending) in self.pending.drain() {
-            pending.finish(Err(error), wake);
+            Answer::finish(pending.answer, Err(error), wake);
         }
         self.bindings.retain(|_, binding| {
             if binding.bound.is_none() && binding.size == 0 {
@@ -333,7 +426,7 @@ impl Session {
             }
             !binding.users.is_empty()
         });
-        let (tx, rx) = mpsc::sync_channel(CONTROL_LIMIT);
+        let (tx, rx) = mpsc::sync_channel(CONTROL_LIMIT + 1);
         self.tx = Some(tx);
         self.issue(Op::OpenUid(&uid), Weak::new())?;
         Ok(rx)
@@ -353,7 +446,10 @@ impl Session {
             let _ = socket.shutdown(Shutdown::Both);
         }
         for (_, pending) in session.pending.drain() {
-            pending.finish(Err(error), &mut wake);
+            Answer::finish(pending.answer, Err(error), &mut wake);
+        }
+        for answer in session.waiters.drain(..) {
+            Answer::finish(answer, Err(error), &mut wake);
         }
         let Session { bindings, ready, .. } = &mut *session;
         for binding in bindings.values_mut() {
@@ -461,7 +557,7 @@ impl Session {
             let bound = match op {
                 Op::Subscribed { handle, size } | Op::Observed { handle, size }
                 | Op::Acquired { handle, size } if handle != 0 && size != 0 => {
-                    if restoring && binding.size != usize::from(size) {
+                    if restoring && !binding.follow_size && binding.size != usize::from(size) {
                         binding.finish(Err(Error::Invalidated), &mut self.ready, wake);
                         if binding.users.is_empty() {
                             self.bindings.remove(&request);
@@ -474,6 +570,17 @@ impl Session {
                 }
                 Op::SubscribeError(ipc::OFFLINE) | Op::ObserveError(ipc::OFFLINE) if restoring => {
                     return Err(Error::Offline);
+                }
+                Op::SubscribeError(ipc::NOT_FOUND) | Op::ObserveError(ipc::NOT_FOUND) if restoring => {
+                    if binding.users.is_empty() {
+                        self.bindings.remove(&request);
+                    } else {
+                        for user in binding.users.values_mut() {
+                            wake.extend(user.waker.take());
+                        }
+                        self.schedule_retry();
+                    }
+                    return Ok(());
                 }
                 Op::SubscribeError(_) | Op::ObserveError(_) if restoring => Err(Error::Invalidated),
                 Op::SubscribeError(s) | Op::ObserveError(s) | Op::AcquireError(s) => Err(status(s)),
@@ -501,13 +608,6 @@ impl Session {
                 self.disconnected = false;
                 // 新 daemon 可以从 1 重新计数。保持 SDK 会话号连续，避免复用旧字段表。
                 self.generation_offset = self.state.generation.wrapping_sub(generation);
-                for (&request, binding) in &self.bindings {
-                    if binding.bound.is_none() {
-                        let op = binding.role.bind(&binding.name, binding.mode);
-                        let pending = self.enqueue(Frame { request, op }, Weak::new())?;
-                        self.pending.insert(request, pending);
-                    }
-                }
                 return self.notify(Op::State { generation, online: true }, wake);
             }
             Op::Opened { uid, generation } => {
@@ -539,7 +639,7 @@ impl Session {
             }
             _ => return Err(Error::Protocol),
         };
-        self.pending.remove(&request).unwrap().finish(reply, wake);
+        Answer::finish(self.pending.remove(&request).unwrap().answer, reply, wake);
         Ok(())
     }
 
@@ -563,7 +663,11 @@ impl Session {
             Op::State { generation, online } => {
                 let generation = generation.wrapping_add(self.generation_offset);
                 self.state = State { generation, online };
-                if !online {
+                self.retry_at = None;
+                if online {
+                    self.restore()?;
+                    self.wake_waiters(wake);
+                } else {
                     for binding in self.bindings.values_mut() {
                         // 尚未确认的 ACQUIRE 仍要接收对应的回复。
                         if binding.role == Role::Writer && matches!(binding.bound, Some(Ok(_))) {
@@ -582,8 +686,10 @@ impl Session {
             }
             Op::Invalidated(handle) => {
                 for binding in self.bindings.values_mut() {
-                    if binding.bound == Some(Ok(handle)) {
-                        binding.finish(Err(Error::Invalidated), &mut self.ready, wake);
+                    if binding.role != Role::Writer && binding.bound == Some(Ok(handle)) {
+                        // daemon 只报告旧句柄失效。重新按名称申请才能区分迟到和尺寸变化。
+                        binding.bound = None;
+                        self.schedule_retry();
                         break;
                     }
                 }
@@ -653,7 +759,11 @@ impl Handle {
     pub async fn bind(
         session: &Shared, role: Role, name: &str, mode: Mode, expected: usize,
     ) -> Result<Self> {
-        Self::open(session, role, name, mode, expected, usize::from(mode == Mode::Latest)).await
+        Self::open(session, role, name, mode, Some(expected), usize::from(mode == Mode::Latest)).await
+    }
+
+    pub async fn follow(session: &Shared, dir: super::Direction, name: &str) -> Result<Self> {
+        Self::open(session, Role::reader(dir), name, Mode::Queue, None, 0).await
     }
 
     pub async fn subscribe(
@@ -666,11 +776,11 @@ impl Handle {
             return Err(Error::Limit);
         }
         // 同一 IPC 订阅可服务多种深度，在本地为各读者独立保留历史。
-        Self::open(session, role, name, Mode::Queue, expected, depth).await
+        Self::open(session, role, name, Mode::Queue, Some(expected), depth).await
     }
 
     async fn open(
-        session: &Shared, role: Role, name: &str, mode: Mode, expected: usize, depth: usize,
+        session: &Shared, role: Role, name: &str, mode: Mode, expected: Option<usize>, depth: usize,
     ) -> Result<Self> {
         let (handle, generation) = {
             let mut s = session.lock().unwrap();
@@ -679,14 +789,21 @@ impl Handle {
                 b.role == role && b.name == name && !matches!(b.bound, Some(Err(_)))
             });
             let key = if let Some((&key, binding)) = existing {
-                if binding.mode != mode {
+                if binding.mode != mode || binding.follow_size != expected.is_none() {
                     return Err(Error::Status(ipc::BUSY));
+                }
+                // 新读者可能刚查到通道，不能复用上一次重试的 NOT_FOUND。
+                if binding.bound.is_none() && !s.pending.contains_key(&key) {
+                    let op = role.bind(name, mode);
+                    let pending = s.enqueue(Frame { request: key, op }, Weak::new())?;
+                    s.pending.insert(key, pending);
                 }
                 key
             } else {
                 let key = s.issue(role.bind(name, mode), Weak::new())?;
                 s.bindings.insert(key, Binding {
-                    role, name: name.into(), mode, size: 0, bound: None, users: HashMap::new(),
+                    role, name: name.into(), mode, follow_size: expected.is_none(),
+                    size: 0, bound: None, users: HashMap::new(),
                 });
                 key
             };
@@ -700,14 +817,18 @@ impl Handle {
             if role == Role::Writer && s.generation()? != generation {
                 return Poll::Ready(Err(Error::Offline));
             }
+            let pending = s.pending.contains_key(&handle.key);
             let binding = s.bindings.get_mut(&handle.key).unwrap();
             if let Some(result) = binding.bound {
                 return Poll::Ready(result.map(|_| binding.size));
             }
+            if binding.size != 0 && !pending {
+                return Poll::Ready(Err(Error::Status(ipc::NOT_FOUND)));
+            }
             binding.users.get_mut(&handle.user).unwrap().waker = Some(cx.waker().clone());
             Poll::Pending
         }).await?;
-        if expected != actual {
+        if let Some(expected) = expected && expected != actual {
             return Err(Error::Size { expected, actual });
         }
         Ok(handle)
@@ -948,6 +1069,43 @@ mod tests {
         assert_eq!(s.generation(), Err(Error::Offline));
         assert_eq!(s.issue(Op::Stats, Weak::new()), Err(Error::Offline));
         assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn missing_channel_recovers_both_readers_without_a_second_online_event() {
+        let (shared, rx) = connected();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut bind = Box::pin(Handle::subscribe(&shared, Role::Tx, "drive", 1, 2));
+        assert!(bind.as_mut().poll(&mut cx).is_pending());
+        let bytes = rx.try_recv().unwrap();
+        let key = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap().request;
+        deliver(&shared, key, Op::Subscribed { handle: 7, size: 1 });
+        let Poll::Ready(Ok(mut first)) = bind.as_mut().poll(&mut cx) else { panic!() };
+        let mut second = crate::trobot::block_on(Handle::subscribe(&shared, Role::Tx, "drive", 1, 1)).unwrap();
+        let watch = second.watch();
+        deliver(&shared, 0, Op::State { generation: 2, online: false });
+        deliver(&shared, 0, Op::Invalidated(7));
+        assert!(rx.try_recv().is_err());
+        deliver(&shared, 0, Op::State { generation: 2, online: true });
+        let bytes = rx.try_recv().unwrap();
+        let sub = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(sub.op, Op::Subscribe { name: "drive", mode: Mode::Queue });
+        deliver(&shared, sub.request, Op::SubscribeError(ipc::NOT_FOUND));
+        assert!(first.poll_sample(&mut cx).is_pending());
+        let mut s = shared.lock().unwrap();
+        assert!(s.ready.readers.is_empty());
+        assert!(s.retry_at.is_some());
+        s.restore().unwrap();
+        drop(s);
+        let bytes = rx.try_iter().find(|bytes| !bytes.is_empty()).unwrap();
+        let sub = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap();
+        deliver(&shared, sub.request, Op::Subscribed { handle: 9, size: 1 });
+        deliver(&shared, 0, Op::Data { generation: 2, handle: 9, host_mono_ns: 1, data: &[42] });
+        assert_eq!(shared.lock().unwrap().ready.readers.front(), Some(&watch));
+        for reader in [&mut first, &mut second] {
+            let Poll::Ready(Ok(Some(sample))) = reader.poll_sample(&mut cx) else { panic!() };
+            assert_eq!(&*sample.data, &[42]);
+        }
     }
 
     #[test]

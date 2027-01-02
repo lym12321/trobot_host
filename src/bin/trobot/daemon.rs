@@ -5,7 +5,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use trobot_protocol::device::discovery::parse_uid;
 use trobot_protocol::ipc;
-use trobot_protocol::trobot::{self, Board, Channel, Direction, Event, Field, Mode, RawReceiver, RawSample,
+use trobot_protocol::trobot::{self, Board, Channel, Direction, Event, Field, RawReceiver, RawSample,
                               block_on, block_on_until, now_ns};
 
 fn connection_error(error: trobot::Error) -> Box<dyn std::error::Error> {
@@ -181,12 +181,13 @@ struct Track {
     ch: Channel,
     fields: Vec<Field>,
     rx: RawReceiver,
+    waiting: bool,
     last_rx: u64,
 }
 
-fn bind_rx(board: &Board, ch: &Channel, log: &mut Log) -> Result<RawReceiver> {
+fn bind(board: &Board, dir: Direction, ch: &Channel, log: &mut Option<Log>) -> Result<RawReceiver> {
     let size = usize::from(ch.size);
-    if log.rx_failures {
+    if dir == Direction::Rx && let Some(log) = log && log.rx_failures {
         match block_on(board.record_rx(&ch.name, size)) {
             Ok(rx) => return Ok(rx),
             Err(trobot::Error::Status(ipc::INVALID)) => {
@@ -197,7 +198,30 @@ fn bind_rx(board: &Board, ch: &Channel, log: &mut Log) -> Result<RawReceiver> {
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(block_on(board.raw_receiver(Direction::Rx, &ch.name, size, Mode::Queue))?)
+    Ok(block_on(board.follow(dir, &ch.name))?)
+}
+
+fn fields(
+    board: &Board, dir: Direction, ch: &Channel, selected: bool, raw: bool, log: &mut Option<Log>,
+) -> Result<Vec<Field>> {
+    if let Some(log) = log {
+        log.entry(format_args!("channel {dir:?} {} {} {} {selected}", ch.id, ch.name, ch.size), &[])?;
+        let mut bodies = Vec::new();
+        match block_on(board.read_schema(dir, ch, |body| bodies.push(body))) {
+            Ok(_) => {
+                for body in bodies {
+                    log.entry(format_args!("schema"), &body)?;
+                }
+            }
+            Err(trobot::Error::Protocol | trobot::Error::Status(ipc::IO)) => {
+                log.entry(format_args!("schema_error {dir:?} {}", ch.name), &[])?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else if !raw {
+        return Ok(block_on(board.schema(dir, ch))?);
+    }
+    Ok(Vec::new())
 }
 
 fn catalog(
@@ -215,51 +239,35 @@ fn catalog(
         let entries = if log.is_some() {
             block_on(board.channels(dir))?
         } else if dir == names[0].0 {
-            vec![channel(board, dir, names[0].1)?]
+            let name = names[0].1;
+            if tracks.is_empty() {
+                vec![channel(board, dir, name)?]
+            } else {
+                match block_on(board.channel(dir, name)) {
+                    Err(trobot::Error::Status(ipc::NOT_FOUND)) => continue,
+                    result => vec![result?],
+                }
+            }
         } else {
             continue;
         };
         for ch in entries {
             let selected = names.is_empty() || names.contains(&(dir, &ch.name));
-            let fields = if let Some(log) = log {
-                log.entry(format_args!("channel {dir:?} {} {} {} {selected}", ch.id, ch.name, ch.size), &[])?;
-                let mut bodies = Vec::new();
-                match block_on(board.read_schema(dir, &ch, |body| bodies.push(body))) {
-                    Ok(_) => {
-                        for body in bodies {
-                            log.entry(format_args!("schema"), &body)?;
-                        }
-                    }
-                    Err(trobot::Error::Protocol | trobot::Error::Status(ipc::IO)) => {
-                        log.entry(format_args!("schema_error {dir:?} {}", ch.name), &[])?;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-                Vec::new()
-            } else if raw {
-                Vec::new()
-            } else {
-                block_on(board.schema(dir, &ch))?
-            };
+            let fields = fields(board, dir, &ch, selected, raw, log)?;
             if !selected {
                 continue;
             }
             // 原地更新目录，后续查询掉线时仍能取完已绑定通道的录制样本。
-            let old = tracks.iter().position(|t| {
-                t.dir == dir && t.ch.name == ch.name && t.ch.size == ch.size && !t.rx.is_invalidated()
-            });
+            let old = tracks.iter().position(|t| t.dir == dir && t.ch.name == ch.name);
             let index = if let Some(i) = old {
                 tracks[i].ch = ch;
                 tracks[i].fields = fields;
+                tracks[i].waiting = false;
                 tracks[i].last_rx = 0;
                 i
             } else {
-                let rx = if dir == Direction::Rx && let Some(log) = log {
-                    bind_rx(board, &ch, log)?
-                } else {
-                    block_on(board.raw_receiver(dir, &ch.name, usize::from(ch.size), Mode::Queue))?
-                };
-                tracks.push(Track { dir, ch, fields, rx, last_rx: 0 });
+                let rx = bind(board, dir, &ch, log)?;
+                tracks.push(Track { dir, ch, fields, rx, waiting: false, last_rx: 0 });
                 tracks.len() - 1
             };
             tracks.swap(current, index);
@@ -269,20 +277,44 @@ fn catalog(
     if board.generation()? != generation {
         return Err(trobot::Error::Offline.into());
     }
-    if !names.is_empty() && current != names.len() {
+    if !names.is_empty() && tracks.len() != names.len() {
         return Err("selected channel disappeared".into());
     }
-    if current == 0 {
+    if tracks.is_empty() {
         return Err("board has no channels".into());
     }
-    tracks.truncate(current);
+    // 由 SDK 恢复迟到的订阅。其余通道可以立即收帧。
+    for track in &mut tracks[current..] {
+        track.waiting = true;
+        track.last_rx = 0;
+        let dir = if track.dir == Direction::Tx { "TX" } else { "RX" };
+        eprintln!("waiting for {dir} channel '{}'", track.ch.name);
+    }
     Ok(generation)
+}
+
+fn refresh(board: &Board, track: &mut Track, raw: bool, log: &mut Option<Log>, generation: u32) -> Result<()> {
+    if board.generation()? != generation {
+        return Err(trobot::Error::Offline.into());
+    }
+    if track.waiting {
+        let ch = block_on(board.channel(track.dir, &track.ch.name))?;
+        track.fields = fields(board, track.dir, &ch, true, raw, log)?;
+        track.ch = ch;
+        track.waiting = false;
+    }
+    if track.rx.is_invalidated() {
+        track.rx = bind(board, track.dir, &track.ch, log)?;
+    }
+    if board.generation()? != generation {
+        return Err(trobot::Error::Offline.into());
+    }
+    Ok(())
 }
 
 enum Update {
     Event(Event),
-    Sample(usize, RawSample),
-    Invalidated(usize),
+    Sample(usize, Option<RawSample>),
 }
 
 fn next(board: &mut Board, tracks: &mut [Track], start: usize, deadline: Instant) -> Result<Option<Update>> {
@@ -293,10 +325,7 @@ fn next(board: &mut Board, tracks: &mut [Track], start: usize, deadline: Instant
         for offset in 0..tracks.len() {
             let i = (start + offset) % tracks.len();
             if let Poll::Ready(sample) = tracks[i].rx.poll_sample(cx) {
-                return Poll::Ready(sample.map(|sample| match sample {
-                    Some(sample) => Update::Sample(i, sample),
-                    None => Update::Invalidated(i),
-                }));
+                return Poll::Ready(sample.map(|sample| Update::Sample(i, sample)));
             }
         }
         Poll::Pending
@@ -381,7 +410,7 @@ fn stream(
             stats_at = Instant::now() + Duration::from_secs(1);
         }
         let deadline = Instant::now() + Duration::from_millis(200);
-        // 重连先使旧句柄失效，再通知上线。目录就绪前只等事件。
+        // 目录就绪前只等事件。
         let active = if generation.is_some() { tracks.as_mut_slice() } else { &mut [] };
         match next(&mut board, active, start, deadline)? {
             None => continue,
@@ -415,22 +444,30 @@ fn stream(
                 generation = None;
                 reload = state.online && state == board.state()?;
             }
-            Some(Update::Invalidated(i)) => {
-                let state = board.state()?;
-                if state.online && Some(state.generation) == generation {
-                    return Err(format!("{} invalidated", tracks[i].ch.name).into());
-                }
-            }
             Some(Update::Sample(i, sample)) => {
                 start = i + 1;
+                let track = &mut tracks[i];
+                if track.waiting || sample.is_none() {
+                    match refresh(&board, track, raw, &mut log, generation.unwrap()) {
+                        Ok(()) => {}
+                        Err(e) if matches!(e.downcast_ref(), Some(trobot::Error::Offline | trobot::Error::Disconnected)) => {
+                            generation = None;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let Some(sample) = sample else { continue };
                 if Some(sample.generation) != generation {
                     eprintln!("dropped sample during reconnect");
                     if let Some(log) = &mut log {
-                        log.entry(format_args!("event {} dropped {} {}", now_ns(), sample.generation, tracks[i].ch.name), &[])?;
+                        log.entry(format_args!("event {} dropped {} {}", now_ns(), sample.generation, track.ch.name), &[])?;
                     }
                     continue;
                 }
-                let track = &mut tracks[i];
+                if sample.data.len() != usize::from(track.ch.size) {
+                    return Err(trobot::Error::Protocol.into());
+                }
                 if let Some(log) = &mut log {
                     record_sample(log, track, sample)?;
                 } else {

@@ -169,6 +169,8 @@ fn main() -> trobot::Result<()> {
 | `stats_after(queued_ns)` | 等到指定时刻及之前的指令离开设备写队列，再向板端查询统计。传 `u64::MAX` 等到 daemon 收到本请求时已入队的全部指令离队 |
 | `recv()`、`sample()` | 前者返回业务值，后者还带 `generation` 和 `host_mono_ns`。普通读者离线时清空旧样本，等待恢复。读句柄失效返回 `None` |
 | `RawReceiver::is_invalidated()` | 刷新目录时检查旧句柄。返回 `true` 时，即使同名同长度通道再次出现，也要重新绑定 |
+| `board.wait_channel(dir, name).await` | 等待原板和指定通道，返回当前目录项。可用 `block_on_until` 限时等待，取消等待不会建立订阅或消费事件 |
+| `board.follow(dir, name).await` | 按名称收原始帧，长度跟随每次订阅确认。调用方按会话刷新字段表，解码前核对帧长 |
 | `publisher::<T>(name)`、`publish(&value)` | 申请 RX 写权限，发布时返回入队请求号。重连后的首次发布重新申请写权限，其他连接占用时返回 `BUSY` |
 | `send_once(name, data, generation)` | 按编码时的会话编号发送一次，等待指令离开设备队列再释放临时 Writer。Python 的 `board.send` 自动传入字段表所属的会话编号 |
 | `state()`、`event()` | `state` 读取当前状态，`event` 按到达顺序取出状态变化和写失败通知。`WriteFailed` 含原会话、请求号和写句柄 |
@@ -181,7 +183,7 @@ fn main() -> trobot::Result<()> {
 
 首次打开失败直接返回错误。成功打开后，若 `trobotd` 断开，查询和写入返回 `Disconnected`。服务恢复后，SDK 在同一条连接上按原 UID 重试 OPEN，等待目标板期间查询和写入返回 `Offline`。
 
-SDK 自动恢复名称、方向和长度匹配的订阅、观察和录制。每个 `Board` 的 `generation` 跨 daemon 重启连续递增，字段表随会话刷新。换代前的写请求不会重发。
+板子或 `trobotd` 重启后，SDK 自动恢复已有订阅、观察和录制。通道暂缺时，发送线程每 200 ms 按方向和名称重试，其他通道继续收帧。原板离线时等待上线事件，最后一名读者退出后停止重试。定长订阅遇到长度变化会失效。每个 `Board` 的 `generation` 跨 daemon 重启连续递增。换代前的写请求不会重发。
 
 `board.stats().await` 返回设备与 daemon 的统计。每条连接最多有 256 个在途请求和 256 条未读事件。请求满时返回 `Error::Limit`，事件溢出或关闭请求无法排队时断开连接。
 
@@ -189,11 +191,11 @@ SDK 自动恢复名称、方向和长度匹配的订阅、观察和录制。每�
 
 运行时才知道尺寸的客户端用 `raw_subscription(dir, name, size, depth)` 和 `raw_publisher(name, size)`。用 `publish(data, generation)` 传入编码前的会话编号。读回的 `RawSample` 持有共享字节，写入时校验整帧长度。
 
-CLI 采集和录制用 `raw_receiver(dir, name, size, mode)` 选择 IPC 模式。`Queue` 满时丢新，`Latest` 覆盖未读值。同一连接的同一通道须使用相同 IPC 模式，按深度订阅使用 `Queue`。`read_schema` 的回调接收单个字段的原始响应体，整张表校验成功后才可用于解释样本。同步调用可用 `block_on`。Linux 的 [C ABI、C++20 和 Python 绑定](../bindings/README.md) 共用同一个 SDK。
+用 `raw_receiver(dir, name, size, mode)` 选择 IPC 模式。`Queue` 满时丢新，`Latest` 覆盖未读值。同一连接的同一通道须使用相同 IPC 模式和长度策略，按深度订阅及 `follow` 使用 `Queue`。`read_schema` 的回调接收单个字段的原始响应体，整张表校验成功后才可用于解释样本。同步调用可用 `block_on`。Linux 的 [C ABI、C++20 和 Python 绑定](../bindings/README.md) 共用同一个 SDK。
 
 ## Recorder
 
-`trobot record chassis --all` 订阅本次枚举到的全部 TX 并观察全部 RX，会增加物理流量。录制期间新增的通道在下次上线或重新开始录制时加入。可用 `trobot record chassis tx:drive rx:cmd` 限定通道。每次上线都按同一 UID 重新读目录和 Schema，按新尺寸重新绑定发生变化的通道。指定的通道消失时返回错误。
+`trobot record chassis --all` 订阅本次枚举到的全部 TX 并观察全部 RX，会增加物理流量。录制期间首次出现的新通道在下次上线或重新开始录制时加入。可用 `trobot record chassis tx:drive rx:cmd` 限定通道。每次上线都按同一 UID 重新读目录和 Schema。已录制的通道暂缺时继续录制其余通道，恢复后在首帧前补记目录和字段表。
 
 `.trlog` v1 的文件头为 `54 52 4f 42 4f 54 01 0a`。各条记录依次为正文长度 `u16 LE`、正文、CRC-16/MCRF4XX `u16 LE`。校验覆盖长度和正文。正文由空格分隔的 ASCII 元数据、一个零字节和可选原始字节组成。
 

@@ -80,7 +80,17 @@ with trobot.Board() as board:
 
 `board.status` 返回 `online`、`offline`（板子离线）或 `disconnected`（无法连接 `trobotd`）。
 
-成功打开后，SDK 按 UID 重连，清空旧样本，恢复名称、方向和长度一致的订阅，重新读取字段表。阻塞读继续等待。通道消失或长度改变时，读取会报 `trobot.INVALIDATED` 并关闭旧订阅。下次 `board.recv()` 重新查找通道，显式订阅则需重新创建。
+板子上线后才创建通道时，可以在首次订阅前等它就绪。
+
+```python
+with trobot.Board("chassis", timeout=5) as board:
+    if board.wait_channel("drive", timeout=5):
+        print(board.recv("drive"))
+```
+
+`wait_channel` 默认等 TX，指定 `direction="rx"` 可等 RX。省略超时会持续等待，传 0 只查一次。通道就绪返回 `True`，超时返回 `False`。
+
+断线后，已有订阅和回调自动等待原 UID、方向和名称对应的通道，其他通道继续收帧。按字段名读取时自动刷新字段表。长度改变会报 `trobot.INVALIDATED` 并关闭旧订阅。下次 `board.recv()` 重新查找通道，显式订阅需重新创建。
 
 恢复后可继续用原来的发布者。收到新反馈后再调用 `publish()`，这时才重新申请写权限。旧指令不会重发。
 
@@ -135,6 +145,8 @@ struct trobot::wire<cmd_t> : trobot::fields<cmd_t, &cmd_t::vx, &cmd_t::vy, &cmd_
 板端载荷含填充或需要自定义转换时，可直接特化 [`trobot::wire<T>`](trobot.hpp)，提供常量 `size` 和所需的静态函数 `T decode(std::span<const uint8_t, size>)`、`void encode(const T &, std::span<uint8_t, size>)`。编码时写满整个缓冲区。
 
 用 `drive.try_sample_for(std::chrono::milliseconds{100})` 等待新样本，超时返回 `std::nullopt`。`board.status()` 返回 `trobot::connection` 的 `online`、`offline` 或 `disconnected`。
+
+首次订阅前可调用 `board.wait_channel("drive", std::chrono::seconds{5})`，超时返回 `false`。等待 RX 时，第三个参数传 `TROBOT_RX`。
 
 C++ 也支持回调。用 `auto id = board.subscribe<drive_t>("drive", on_drive)` 注册，调用 `board.spin()` 分发，`board.unsubscribe(id)` 退订。同步订阅用 `drive.close()` 关闭。句柄析构时自动释放。
 

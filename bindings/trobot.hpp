@@ -143,6 +143,11 @@ inline void check(int status) {
     if (status != TROBOT_OK) throw error(status);
 }
 
+inline uint32_t timeout_ms(std::chrono::milliseconds timeout) {
+    if (!std::in_range<uint32_t>(timeout.count())) throw std::invalid_argument("invalid timeout");
+    return static_cast<uint32_t>(timeout.count());
+}
+
 template <class T>
 uint32_t validate(const trobot_board *board, int dir, const char *name) {
     uint32_t generation = 0;
@@ -199,10 +204,9 @@ public:
     }
 
     std::optional<trobot_sample_info> try_sample_for(std::span<uint8_t> data, std::chrono::milliseconds timeout) {
-        if (!std::in_range<uint32_t>(timeout.count())) throw std::invalid_argument("invalid timeout");
         trobot_sample_info info;
         const int status = trobot_sample_for(ptr_.get(), data.data(), data.size(), &info,
-                                             static_cast<uint32_t>(timeout.count()));
+                                             detail::timeout_ms(timeout));
         if (status == TROBOT_AGAIN) return std::nullopt;
         detail::check(status);
         return info;
@@ -366,6 +370,13 @@ public:
         return connection::online;
     }
 
+    bool wait_channel(const char *name, std::chrono::milliseconds timeout, int dir = TROBOT_TX) const {
+        const int status = trobot_wait_channel(ptr_.get(), dir, name, detail::timeout_ms(timeout));
+        if (status == TROBOT_AGAIN) return false;
+        detail::check(status);
+        return true;
+    }
+
     raw_subscription subscribe(const char *name, size_t size, size_t depth = 1) const {
         return {ptr_.get(), TROBOT_TX, name, size, depth};
     }
@@ -419,9 +430,8 @@ public:
     void on_write_failed(std::function<void(uint32_t)> fn) { write_failed_ = std::move(fn); }
 
     bool spin_once(std::chrono::milliseconds timeout = std::chrono::milliseconds{UINT32_MAX}) {
-        if (!std::in_range<uint32_t>(timeout.count())) throw std::invalid_argument("invalid timeout");
         size_t id;
-        const int status = trobot_wait_ready(ptr_.get(), static_cast<uint32_t>(timeout.count()), &id);
+        const int status = trobot_wait_ready(ptr_.get(), detail::timeout_ms(timeout), &id);
         if (status == TROBOT_AGAIN) return false;
         detail::check(status);
         if (id) {

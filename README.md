@@ -44,6 +44,8 @@ trobot channels --schema
 
 多板时指定板名，如 `trobot echo chassis/drive`。板名相同时，用 `trobot list` 列出的 UID 替换板名。
 
+通过 `trobotd` 运行 `echo`、`observe` 或 `record` 时，断线后会等待原板和同名通道恢复。录制时其他通道继续收帧。
+
 ## 应用开发
 
 Python 的 `trobot.Board()` 自动选择唯一在线的开发板，也可用 `trobot.Board("chassis")` 指定板名。
@@ -58,6 +60,8 @@ with trobot.Board() as board:
 ```
 
 `recv()` 首次读取时订阅，之后每次取最新的未读帧。用 `board.unsubscribe("drive")` 停止接收。
+
+板子上线后才创建通道时，先用 `board.wait_channel("drive", timeout=5)` 等待，超时返回 `False`。
 
 用回调持续打印轮速。
 

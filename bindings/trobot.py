@@ -5,7 +5,7 @@ from math import ceil, isfinite
 from os import getpid
 from pathlib import Path
 from struct import Struct, error as StructError
-from threading import Lock, RLock
+from threading import Condition, Lock, RLock
 from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import NamedTuple, Union
@@ -117,6 +117,14 @@ def _text(name):
     if "\0" in name:
         raise ValueError("embedded NUL")
     return name.encode("ascii")
+
+
+def _direction(direction):
+    if direction in ("tx", TX):
+        return TX
+    if direction in ("rx", RX):
+        return RX
+    raise ValueError("expected direction='tx' or 'rx'")
 
 
 def devices():
@@ -410,17 +418,33 @@ class Board(_Handle):
         self._callbacks = {}
         self._on_connect = self._on_disconnect = self._on_write_failed = None
         self._spinning = Lock()
-        self._waiting = Lock()
+        self._waiting = Condition(self._lock)
+        self._waiters = 0
         self._closing = False
 
     def close(self):
         if self._pid != getpid():
             return
         self._closing = True
-        with self._waiting, self._lock, ExitStack() as stack:
+        with self._waiting, ExitStack() as stack:
+            self._waiting.wait_for(lambda: self._waiters == 0)
             stack.callback(super().close)
             for channel in list(self._channels):
                 stack.callback(channel.close)
+
+    def _wait(self, fn, *args):
+        # 只读等待可并发。保持指针有效，同时让其他线程继续分发回调和查询字段表。
+        with self._guard():
+            if self._closing:
+                return None
+            self._waiters += 1
+        try:
+            return fn(self._ptr, *args)
+        finally:
+            with self._waiting:
+                self._waiters -= 1
+                if self._closing and not self._waiters:
+                    self._waiting.notify_all()
 
     def channels(self):
         result = []
@@ -432,6 +456,24 @@ class Board(_Handle):
         _check(self._call(_lib.trobot_channels, visit, None))
         return result
 
+    def wait_channel(self, name, *, direction="tx", timeout=None):
+        """等原板上的通道出现，超时返回 False。timeout 以秒计，0 只查询一次。"""
+        direction = _direction(direction)
+        name = _text(name)
+        deadline = _deadline(timeout)
+        wait = _lib.trobot_wait_channel
+        wait.argtypes = [_handle, c.c_int, c.c_char_p, c.c_uint32]
+        while not self._closing:
+            status = self._wait(wait, direction, name, _wait_ms(deadline))
+            if status is None:
+                break
+            if status != _AGAIN:
+                _check(status)
+                return True
+            if deadline is not None and monotonic() >= deadline:
+                return False
+        raise ValueError("closed board")
+
     def schema(self, name, *, direction=None):
         """返回字段名到类型的映射。收发通道同名时指定 direction="tx" 或 "rx"。"""
         if direction is None:
@@ -441,13 +483,7 @@ class Board(_Handle):
             if len(matches) > 1:
                 raise ValueError(f"{name!r} has both TX and RX, specify direction='tx' or 'rx'")
             direction = matches[0]
-        if direction in ("tx", TX):
-            direction = TX
-        elif direction in ("rx", RX):
-            direction = RX
-        else:
-            raise ValueError("expected direction='tx' or 'rx'")
-        schema = self._schema(direction, name)
+        schema = self._schema(_direction(direction), name)
         result = {}
         for field, (layout, _, count) in schema.fields.items():
             kind = _FIELD_TYPES[layout.format[-1]]
@@ -616,10 +652,9 @@ class Board(_Handle):
         try:
             ready = c.c_size_t()
             while not self._closing:
-                with self._waiting:
-                    if self._closing:
-                        return False
-                    status = _lib.trobot_wait_ready(self._ptr, _wait_ms(deadline), c.byref(ready))
+                status = self._wait(_lib.trobot_wait_ready, _wait_ms(deadline), c.byref(ready))
+                if status is None:
+                    return False
                 if status == _AGAIN:
                     if deadline is not None and monotonic() >= deadline:
                         return False

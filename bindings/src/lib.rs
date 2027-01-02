@@ -165,6 +165,27 @@ unsafe extern "C" fn trobot_generation(board: Option<&Board>, out: *mut u32) -> 
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_wait_channel(
+    board: Option<&Board>, dir: c_int, name: *const c_char, timeout_ms: u32,
+) -> c_int {
+    call(|| {
+        let board = board.ok_or(INVALID)?;
+        let dir = direction(dir)?;
+        let name = unsafe { text(name)? };
+        if timeout_ms == 0 {
+            return match block_on(board.channel(dir, name)) {
+                Ok(_) => Ok(()),
+                Err(Error::Offline | Error::Disconnected | Error::Status(trobot_protocol::ipc::NOT_FOUND)) => Err(AGAIN),
+                Err(e) => Err(status(e)),
+            };
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+        block_on_until(board.wait_channel(dir, name), deadline).ok_or(AGAIN)?.map_err(status)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn trobot_channels(
     board: Option<&Board>, visit: Option<extern "C" fn(*mut c_void, c_int, *const c_char, u16)>,
     ctx: *mut c_void,

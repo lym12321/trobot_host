@@ -46,6 +46,8 @@ int trobot_open_uid(const char *hex24, trobot_board **out);
 int trobot_open_for(const char *name, const char *hex24, uint32_t timeout_ms, trobot_board **out);
 // 本地查询。服务断开返回 TROBOT_DISCONNECTED，板子离线返回 TROBOT_OFFLINE。
 int trobot_generation(const trobot_board *board, uint32_t *generation);
+// 等待原板上的指定通道。超时返回 TROBOT_AGAIN，0 只查询一次。
+int trobot_wait_channel(const trobot_board *board, int direction, const char *name, uint32_t timeout_ms);
 
 typedef void (*trobot_channel_fn)(void *ctx, int direction, const char *name, uint16_t size);
 int trobot_channels(const trobot_board *board, trobot_channel_fn visit, void *ctx);

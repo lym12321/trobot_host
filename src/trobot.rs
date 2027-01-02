@@ -293,6 +293,21 @@ impl Board {
         }
     }
 
+    /// 等待原板上的同名通道。可取消，等待期间不订阅，也不消费连接事件。
+    pub async fn wait_channel(&self, dir: Direction, name: &str) -> Result<Channel> {
+        if !crate::valid_name(name) {
+            return Err(Error::Status(ipc::INVALID));
+        }
+        loop {
+            match self.channel(dir, name).await {
+                Err(Error::Offline | Error::Disconnected | Error::Status(ipc::NOT_FOUND)) => {
+                    Session::wait_retry(&self.session).await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub async fn channels(&self, dir: Direction) -> Result<Vec<Channel>> {
         let generation = self.generation()?;
         let mut channels = Vec::new();
@@ -391,6 +406,11 @@ impl Board {
         Ok(RawReceiver { handle })
     }
 
+    /// 按名称持续收取原始帧。长度跟随订阅确认，换代后调用方须重新核对目录和字段表。
+    pub async fn follow(&self, dir: Direction, name: &str) -> Result<RawReceiver> {
+        Ok(RawReceiver { handle: Handle::follow(&self.session, dir, name).await? })
+    }
+
     pub async fn raw_publisher(&self, name: &str, size: usize) -> Result<RawPublisher> {
         let handle = Handle::bind(&self.session, Role::Writer, name, Mode::Queue, size).await?;
         Ok(RawPublisher { handle, size })
@@ -432,7 +452,7 @@ impl RawReceiver {
         self.handle.watch()
     }
 
-    /// 重连时通道匹配或订阅失败后，旧句柄永久失效。
+    /// 定长订阅长度改变或恢复被拒绝时，旧句柄永久失效。暂缺的通道继续等待。
     pub fn is_invalidated(&self) -> bool {
         self.handle.is_invalidated()
     }
@@ -489,7 +509,7 @@ impl<T: Wire> Subscription<T> {
         self.raw.watch()
     }
 
-    /// 返回 None 表示通道已失效。跨设备重连时保留仍然匹配的通道。
+    /// 原板或通道暂时离线时继续等。返回 None 表示通道已失效。
     pub async fn recv(&mut self) -> Result<Option<T>> {
         Ok(self.sample().await?.map(|s| s.data))
     }

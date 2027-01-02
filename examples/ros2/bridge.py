@@ -16,6 +16,8 @@ def main():
     joints = node.create_publisher(JointState, "joint_states", 1)
     try:
         with ThreadPoolExecutor(max_workers=1) as worker, trobot.Board(uid="0034002E3438511535313039", timeout=5) as board:
+            if not board.wait_channel("drive", timeout=5):
+                raise SystemExit("trobot_bridge: timed out waiting for drive")
             cmd = board.publisher("cmd")
             ready = Event()
             log = node.get_logger()
