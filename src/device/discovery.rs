@@ -65,6 +65,24 @@ impl Board {
     pub fn channel(&self, dir: Direction, name: &str, size: u16) -> Option<&Channel> {
         self.channels(dir).iter().find(|ch| ch.name == name && ch.size == size)
     }
+
+    fn append(&mut self, dir: Direction, id: u16, body: &[u8]) -> Result<(), Error> {
+        let (info, text) = body.split_first_chunk::<5>().ok_or(Error::Management)?;
+        let size = u16::from_le_bytes([info[3], info[4]]);
+        if info[0] != dir as u8 || info[1..3] != id.to_le_bytes() || !(1..=self.max_payload).contains(&size) {
+            return Err(Error::Management);
+        }
+        let name = name(text)?;
+        let entries = match dir {
+            Direction::Tx => &mut self.tx,
+            Direction::Rx => &mut self.rx,
+        };
+        if id as usize != entries.len() + 1 || entries.iter().any(|c| c.name == name) {
+            return Err(Error::Management);
+        }
+        entries.push(Channel { id, size, name });
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -153,17 +171,31 @@ impl Discovery {
 
     /// 返回 ID 0 的请求载荷。收到匹配回复前，重复调用保留原请求号。
     pub fn request(&self) -> Result<Vec<u8>, Error> {
+        if let Some((dir, id)) = self.channel() {
+            return self.channel_request(dir, id);
+        }
         let mut body = [0; 6];
-        let (op, len) = if let Some((dir, id)) = self.channel() {
-            body[0] = dir as u8;
-            body[1..3].copy_from_slice(&id.to_le_bytes());
-            (CHANNELS, 3)
-        } else {
-            body[0] = 1;
-            body[2..].copy_from_slice(&self.nonce.to_le_bytes());
-            (HELLO, 6)
-        };
-        Management { op, status: 0, rid: self.rid, body: &body[..len] }.encode()
+        body[0] = 1;
+        body[2..].copy_from_slice(&self.nonce.to_le_bytes());
+        Management { op: HELLO, status: 0, rid: self.rid, body: &body }.encode()
+    }
+
+    pub fn channel_request(&self, dir: Direction, id: u16) -> Result<Vec<u8>, Error> {
+        let [lo, hi] = id.to_le_bytes();
+        Management { op: CHANNELS, status: 0, rid: self.rid, body: &[dir as u8, lo, hi] }.encode()
+    }
+
+    /// 在线追加一个 TX 目录项。NOT_FOUND 表示已经到达当前目录末尾。
+    pub fn extend_tx(&mut self, board: &mut Board, id: u16, msg: Message<'_>) -> Result<Progress<()>, Error> {
+        match reply_body(msg, CHANNELS, &mut self.rid) {
+            Ok(None) => Ok(Progress::Ignored),
+            Ok(Some(body)) => {
+                board.append(Direction::Tx, id, body)?;
+                Ok(Progress::Next)
+            }
+            Err(Error::Status(3)) => Ok(Progress::Ready(())),
+            Err(e) => Err(e),
+        }
     }
 
     /// 只在 Ready 时交出完整目录。每轮握手使用新的 nonce。
@@ -177,24 +209,7 @@ impl Discovery {
             return Err(Error::Status(ack.status));
         }
         if let Some((dir, id)) = channel {
-            let (info, text) = ack.body.split_first_chunk::<5>().ok_or(Error::Management)?;
-            let size = u16::from_le_bytes([info[3], info[4]]);
-            let board = self.board.as_mut().unwrap();
-            if info[0] != dir as u8
-                || info[1..3] != id.to_le_bytes()
-                || !(1..=board.max_payload).contains(&size)
-            {
-                return Err(Error::Management);
-            }
-            let name = name(text)?;
-            let entries = match dir {
-                Direction::Tx => &mut board.tx,
-                Direction::Rx => &mut board.rx,
-            };
-            if entries.iter().any(|c| c.name == name) {
-                return Err(Error::Management);
-            }
-            entries.push(Channel { id, size, name });
+            self.board.as_mut().unwrap().append(dir, id, ack.body)?;
         } else {
             let (info, text) = ack.body.split_first_chunk::<24>().ok_or(Error::Management)?;
             if info[2..6] != self.nonce.to_le_bytes() {
@@ -468,6 +483,26 @@ impl Stats {
             sessions: u32::from_le_bytes(*sessions),
         })
     }
+}
+
+#[test]
+fn tx_can_appear_after_the_end_of_the_directory() {
+    let mut scan = Discovery::new(0, 480);
+    let mut board = Board {
+        name: "board".into(), uid: [0; 12], max_payload: 480,
+        tx: vec![Channel { id: 1, size: 8, name: "info".into() }], rx: vec![],
+    };
+    let end = Message { id: 0, payload: &[0x82, 3, 1, 0] };
+    assert!(matches!(scan.extend_tx(&mut board, 2, end), Ok(Progress::Ready(()))));
+    assert_eq!(scan.channel_request(Direction::Tx, 2).unwrap(), [2, 0, 2, 0, 0, 2, 0]);
+    assert!(matches!(scan.extend_tx(&mut board, 2, end), Ok(Progress::Ignored)));
+    let new = Message { id: 0, payload: &[0x82, 0, 2, 0, 0, 2, 0, 4, 0, 2, b'r', b'c'] };
+    assert!(matches!(scan.extend_tx(&mut board, 2, new), Ok(Progress::Next)));
+    assert_eq!(board.channel(Direction::Tx, "info", 8).unwrap().id, 1);
+    assert_eq!(board.channel(Direction::Tx, "rc", 4).unwrap().id, 2);
+    let duplicate = Message { id: 0, payload: &[0x82, 0, 3, 0, 0, 3, 0, 4, 0, 2, b'r', b'c'] };
+    assert!(matches!(scan.extend_tx(&mut board, 3, duplicate), Err(Error::Management)));
+    assert_eq!(board.tx.len(), 2);
 }
 
 #[test]

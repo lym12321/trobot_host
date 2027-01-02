@@ -83,6 +83,7 @@ g++ -std=c++23 -Os -Icomponents/bridge/include -Icomponents/bridge/internal \
 
 - 默认路径 `$XDG_RUNTIME_DIR/trobot/trobotd.sock`，父目录 0700，socket 0600。只接受同一用户。一个 socket 绑定一个设备，每个进程可开多个连接。绑定前可以 LIST。进程内 SDK 复用连接并按句柄计数。
 - 连接完成 HELLO 和目录读取后才可见。设备按 12 B UID 绑定，自动发现的板可换 USB 口。显式串口锁定配置或首次连接的 UID。重复 UID 保留当前连接，拒绝后到者。名称只用于初始解析，多块在线板重名时返回 AMBIGUOUS。CLI 省略板名时查询列表，按唯一在线板的 UID 打开。
+- 板端可在运行中追加 TX 通道。`trobot channels`、`board.channels()` 枚举到缓存末尾时，或按名称查询、订阅未命中时，`trobotd` 按 ID 补读新增的通道。已有订阅继续收帧。若通道尚未创建，本次查询返回 NOT_FOUND。
 - 同一 TX 通道每个连接持有一个订阅位。并发订阅用 desired 集合、confirmed 位、单个在途请求合并，首个订阅者等 MCU ACK 才成功。ACK 到达后重新比较 desired。订阅者在等待中退出时，仍需在 ACK 后补退订。最后一个退出才向 MCU 退订。
 - 单个 RX 通道由至多一个 socket 持有 Writer。先到先得，无强占。非持有者的 WRITE 在 daemon 拒绝。断开、CLOSE、板端离线时释放，取消未下发写入。清除旧写入后再接受下一 Writer，已在物理链路上的命令无法撤回。设备重连不自动恢复 Writer。
 - RX 的 OBSERVE 可多开，记录 daemon 已接受的写入，不触发物理订阅，不获得写入权。发送失败另记状态。TX 的 SUBSCRIBE 获取板端实际发布；观察者和普通订阅者不互相影响。
@@ -192,7 +193,7 @@ CLI 采集和录制用 `raw_receiver(dir, name, size, mode)` 选择 IPC 模式�
 
 ## Recorder
 
-`trobot record chassis --all` 主动订阅全部 TX 并观察全部 RX，会增加物理流量。可用 `trobot record chassis tx:drive rx:cmd` 限定通道。每次上线都按同一 UID 重新读目录和 Schema，按新尺寸重新绑定发生变化的通道。指定的通道消失时返回错误。
+`trobot record chassis --all` 订阅本次枚举到的全部 TX 并观察全部 RX，会增加物理流量。录制期间新增的通道在下次上线或重新开始录制时加入。可用 `trobot record chassis tx:drive rx:cmd` 限定通道。每次上线都按同一 UID 重新读目录和 Schema，按新尺寸重新绑定发生变化的通道。指定的通道消失时返回错误。
 
 `.trlog` v1 的文件头为 `54 52 4f 42 4f 54 01 0a`。各条记录依次为正文长度 `u16 LE`、正文、CRC-16/MCRF4XX `u16 LE`。校验覆盖长度和正文。正文由空格分隔的 ASCII 元数据、一个零字节和可选原始字节组成。
 

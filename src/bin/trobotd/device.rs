@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
-use trobot_protocol::device::discovery::{Board, Discovery, FieldKey, Progress};
+use trobot_protocol::device::discovery::{Board, Direction, Discovery, FieldKey, Progress};
 use trobot_protocol::device::{self, Codec, Message, SerialRx, serial};
 use trobot_protocol::ipc::{NOT_FOUND, NO_SCHEMA, Operation::*};
 
@@ -15,6 +15,7 @@ use trobot_protocol::ipc::{NOT_FOUND, NO_SCHEMA, Operation::*};
 enum Request {
     Hello,
     Channels,
+    NextTx(u16),
     Change(u16, bool),
     Schema(FieldKey),
     Stats { through: u64 },
@@ -119,6 +120,7 @@ impl Device {
     fn begin(&mut self, request: Request) -> io::Result<()> {
         let payload = match request {
             Request::Hello | Request::Channels => self.scan.request(),
+            Request::NextTx(id) => self.scan.channel_request(Direction::Tx, id),
             Request::Change(id, on) => {
                 let ch = &self.board.as_ref().unwrap().tx[id as usize - 1];
                 self.scan.subscription(ch, on).request()
@@ -182,6 +184,10 @@ impl Device {
         }
         if let Some((_, key)) = clients.iter().find_map(|c| c.schema_request) {
             self.begin(Request::Schema(key))?;
+            return Ok(TIMEOUT);
+        }
+        if clients.iter().any(|c| !c.tx_queries.is_empty()) {
+            self.begin(Request::NextTx(board.tx.len() as u16 + 1))?;
             return Ok(TIMEOUT);
         }
         Ok(self.heartbeat.saturating_duration_since(now))
@@ -315,6 +321,23 @@ impl Device {
                         self.board = Some(board);
                     }
                 },
+                Request::NextTx(id) => {
+                    let board = self.board.as_mut().unwrap();
+                    match self.scan.extend_tx(board, id, msg).map_err(protocol)? {
+                        Progress::Ignored => continue,
+                        Progress::Next => {
+                            self.confirmed.push(false);
+                            if let Codec::Usb(rx) = &mut self.codec {
+                                rx.append_tx(board.tx.last().unwrap());
+                            }
+                        }
+                        Progress::Ready(()) => {
+                            for client in &mut *clients {
+                                client.fail_tx_queries(NOT_FOUND);
+                            }
+                        }
+                    }
+                }
                 Request::Change(id, on) => {
                     let idx = id as usize - 1;
                     let ch = &self.board.as_ref().unwrap().tx[idx];

@@ -39,6 +39,7 @@ pub struct Client {
     pub stats_request: u32,
     pub stats_after: u64,
     pub schema_request: Option<(u32, FieldKey)>,
+    pub tx_queries: Vec<u8>,
     pub dead: bool,
     next_handle: u32,
     input: Vec<u8>,
@@ -59,6 +60,7 @@ impl Client {
             stats_request: 0,
             stats_after: 0,
             schema_request: None,
+            tx_queries: Vec::new(),
             dead: false,
             next_handle: 1,
             input: Vec::new(),
@@ -169,8 +171,20 @@ impl Client {
         }
     }
 
+    pub fn fail_tx_queries(&mut self, status: u16) {
+        let queries = std::mem::take(&mut self.tx_queries);
+        let mut input = queries.as_slice();
+        while !input.is_empty() {
+            let raw = input;
+            Frame::decode(&mut input).expect("validated TX query").expect("complete TX query");
+            let reply = Frame::error_reply(raw, status).unwrap();
+            self.reply(reply.request, reply.op);
+        }
+    }
+
     pub fn offline(&mut self, generation: u32) {
         self.discard(None);
+        self.fail_tx_queries(super::OFFLINE);
         self.handles.retain(|h| h.role != Role::Writer);
         let mut i = 0;
         while i < self.handles.len() {

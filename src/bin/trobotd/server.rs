@@ -12,7 +12,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 use trobot_protocol::device::{Baud, Message};
-use trobot_protocol::device::discovery::{FieldKey, format_uid};
+use trobot_protocol::device::discovery::{Direction::Tx, FieldKey, format_uid};
 use trobot_protocol::ipc::{self, BUSY, Frame, INVALID, IO, Mode, NOT_FOUND, OFFLINE, Operation::*};
 use trobot_protocol::trobot::now_ns;
 
@@ -158,6 +158,20 @@ impl Port {
         Ok(())
     }
 
+    fn defer_tx(&mut self, idx: usize, raw: &[u8]) -> Result<(), u16> {
+        let board = self.device.as_ref().and_then(|dev| dev.board.as_ref()).ok_or(OFFLINE)?;
+        if board.tx.len() == u16::MAX as usize {
+            return Err(NOT_FOUND);
+        }
+        // 只暂存已校验的完整查询帧，其他请求和已有订阅照常处理。
+        let queries = &mut self.clients[idx].tx_queries;
+        if queries.len() + raw.len() > ipc::MAX_FRAME {
+            return Err(LIMIT);
+        }
+        queries.extend_from_slice(raw);
+        Ok(())
+    }
+
     fn remove_closed(&mut self) {
         self.clients.retain(|c| {
             if c.dead {
@@ -263,7 +277,7 @@ impl Server {
         found.ok_or(if online && !offline_match { NOT_FOUND } else { OFFLINE })
     }
 
-    fn request(&mut self, id: &mut ClientId, frame: Frame<'_>) -> Result<(), u16> {
+    fn request(&mut self, id: &mut ClientId, frame: Frame<'_>, raw: &[u8]) -> Result<(), u16> {
         match frame.op {
             List | ListTransports => {
                 let mut entries: Vec<_> = self.ports.iter().filter_map(Port::info).collect();
@@ -287,18 +301,33 @@ impl Server {
                 port.clients.push(client);
             }
             OpenName(_) | OpenUid(_) => return Err(INVALID),
-            _ => return self.ports[id.port.ok_or(INVALID)?].request(id.idx, frame),
+            _ => {
+                let port = &mut self.ports[id.port.ok_or(INVALID)?];
+                return match port.request(id.idx, frame) {
+                    Err(NOT_FOUND) if matches!(frame.op,
+                        Catalog { dir: Tx, id: 1.. } | Channel { dir: Tx, .. }
+                        | Schema { dir: Tx, .. } | Subscribe { .. }
+                    ) => port.defer_tx(id.idx, raw),
+                    result => result,
+                };
+            }
         }
         Ok(())
     }
 
     fn read_client(&mut self, id: &mut ClientId) -> io::Result<()> {
         let bytes = self.client(*id).read()?;
-        let mut input = bytes.as_slice();
+        let consumed = self.process_frames(id, &bytes)?;
+        self.client(*id).keep(bytes, consumed);
+        Ok(())
+    }
+
+    fn process_frames(&mut self, id: &mut ClientId, bytes: &[u8]) -> io::Result<usize> {
+        let mut input = bytes;
         while !input.is_empty() && !self.client(*id).dead {
             let raw = input;
             let status = match Frame::decode(&mut input) {
-                Ok(Some(frame)) => match self.request(id, frame) {
+                Ok(Some(frame)) => match self.request(id, frame, &raw[..raw.len() - input.len()]) {
                     Ok(()) => continue,
                     Err(status) => status,
                 },
@@ -309,9 +338,7 @@ impl Server {
             let reply = Frame::error_reply(raw, status).map_err(|_| io::ErrorKind::InvalidData)?;
             self.client(*id).reply(reply.request, reply.op);
         }
-        let consumed = bytes.len() - input.len();
-        self.client(*id).keep(bytes, consumed);
-        Ok(())
+        Ok(bytes.len() - input.len())
     }
 
     fn service_client(&mut self, mut id: ClientId, fd: &PollFd) {
@@ -360,9 +387,20 @@ impl Server {
         let port = &mut self.ports[i];
         let dev = port.device.as_mut().unwrap();
         let was_online = dev.online;
+        let tx_count = dev.board.as_ref().map_or(0, |b| b.tx.len());
         let mut uid = port.uid.or_else(|| self.config.serial(&port.target).and_then(|s| s.uid));
         dev.service(fd, &mut port.clients, &mut uid, port.generation)?;
-        if was_online || dev.board.is_none() {
+        if was_online {
+            if dev.board.as_ref().unwrap().tx.len() != tx_count {
+                for idx in 0..port.clients.len() {
+                    let mut id = ClientId { port: Some(i), idx };
+                    let queries = std::mem::take(&mut self.client(id).tx_queries);
+                    self.process_frames(&mut id, &queries)?;
+                }
+            }
+            return Ok(());
+        }
+        if dev.board.is_none() {
             return Ok(());
         }
         if port.uid.is_none() {

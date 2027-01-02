@@ -33,6 +33,10 @@ impl Rx {
         self.sizes = board.tx.iter().map(|ch| ch.size).collect();
     }
 
+    pub fn append_tx(&mut self, ch: &super::discovery::Channel) {
+        self.sizes.push(ch.size);
+    }
+
     /// 尽早校验头，失步后调用方必须重新打开接口。一次只取一帧。
     pub fn next(&mut self, input: &mut &[u8]) -> Result<Option<Message<'_>>, Error> {
         if self.used < HEADER {
