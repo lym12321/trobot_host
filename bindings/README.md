@@ -1,18 +1,18 @@
 # Linux SDK 绑定
 
-Python、C++20 和 C 通过同一个 `libtrobot.so` 连接 [`trobotd`](../README.md#linux-多进程共享)。用 `trobot channels --schema` 查看板端发布的 TX 通道、接收指令的 RX 通道及各自的字段。
+在 Linux 上[安装 SDK 并启动 trobotd](../README.md#快速开始)。用 `trobot channels --schema` 查看板端发送通道（TX）、接收通道（RX）和字段名。
 
 ## Python
 
-在主机仓库根目录运行一次 [`./install.sh`](../README.md#linux-安装与卸载)，随后可以从任意目录 `import trobot`。启动 `trobotd`，接入一块运行示例固件的板。
+下例使用[模拟底盘](../docs/host.md#ros-2-模拟底盘)的 `drive` 和 `cmd` 通道。使用实板时，按板端应用替换通道名和字段名。
 
 ```python
 import trobot
 
 with trobot.Board() as board:
-    data = board.recv("test")
-    print(data.a, data.b, data.c)
-    board.send("rx_test", ctrl=123)
+    state = board.recv("drive")
+    print(state.speed)
+    board.send("cmd", vx=0, vy=0, rotate=0)
 ```
 
 `Board()` 自动打开唯一在线的板。用 `trobot.devices()` 查看名称、UID、在线状态和连接方式。多板时用 `trobot.Board("chassis")` 指定名称，同名时用 `trobot.Board(uid="0034002E3438511535313039")` 指定 UID。打开后用 `board.channels()` 列出通道、方向和字节数，用 `board.stats()` 查看统计。
@@ -21,7 +21,7 @@ with trobot.Board() as board:
 
 ### 等待反馈和排查断线
 
-用[模拟底盘](../README.md#查看模拟板的通道)读取轮速时，可以用 `timeout` 指定等待样本的秒数。下例等待 100 毫秒，超时后查看当前连接状态。
+`timeout` 以秒为单位。下例等待轮速 100 毫秒，超时后查看连接状态。
 
 ```python
 import trobot
@@ -82,13 +82,6 @@ with trobot.Board("chassis") as board:
     with board.receiver(trobot.TX, "drive", struct.Struct("<I4f")) as drive:
         print(drive.recv())
     board.send("cmd", struct.pack("<3f", 1.0, 0.0, -0.5))
-```
-
-调试源码时，在仓库根目录构建动态库，临时指定模块和库的搜索路径。
-
-```sh
-cargo build --offline --locked --release --manifest-path bindings/Cargo.toml --target-dir target
-PYTHONPATH=bindings LD_LIBRARY_PATH=target/release python3 -B -c 'import trobot; print(trobot.__file__)'
 ```
 
 ## C++20

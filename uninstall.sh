@@ -1,12 +1,20 @@
 #!/bin/sh
 set -eu
 
+cd "$(dirname "$0")"
 prefix=${CARGO_INSTALL_ROOT:-"$HOME/.local"}
+. ./systemd/user.sh
+
 site=$(python3 -c 'import site, sys, sysconfig
 print(site.getusersitepackages() if sys.prefix == sys.base_prefix else sysconfig.get_path("platlib"))')
 pkg="$site/trobot"
 
-cd "$(dirname "$0")"
+if [ -f "$unit" ]; then
+    systemctl --user disable --now trobotd.service
+    rm "$unit"
+    systemctl --user daemon-reload
+fi
+
 if [ -e "$prefix/bin/trobot" ] || [ -e "$prefix/bin/trobotd" ]; then
     cargo uninstall --root "$prefix" trobot-protocol
 fi

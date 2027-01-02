@@ -2,7 +2,7 @@
 
 ## 进程模型
 
-Linux 上一个用户会话启动一个 Rust daemon，可同时接入多个 USB Bulk、CDC 和显式指定的串口。多进程模式下只有 daemon 打开设备。同一轮 `poll` 处理所有端口和客户端，每个端口独立维护通道映射、订阅、Writer 和写队列。客户端独立排队，录制程序在自己的进程内写文件。Windows 和 Linux 的直连调试命令由一个进程独占设备。[命令示例](../README.md#多板并接)
+Linux 上一个用户会话启动一个 Rust daemon，可同时接入多个 USB Bulk、CDC 和显式指定的串口。多进程模式下只有 daemon 打开设备。同一轮 `poll` 处理所有端口和客户端，每个端口独立维护通道映射、订阅、Writer 和写队列。客户端独立排队，录制程序在自己的进程内写文件。Windows 和 Linux 的直连调试命令由一个进程独占设备。
 
 | 组件 | 职责与边界 |
 |---|---|
@@ -14,7 +14,7 @@ Linux 上一个用户会话启动一个 Rust daemon，可同时接入多个 USB 
 
 Linux [自动挂载](../src/bin/trobotd/mount.rs) 启动时先订阅 udev 的 USB 和 tty 事件，再扫描 sysfs。主循环将同批添加、移除和变更事件合并成一次检查。打开、握手或通信失败后，daemon 等一秒重试。显式串口路径缺失时只重查配置的路径。udev 监听不可用时会记录原因，恢复每秒检查 USB 接口。
 
-自动识别要求 VID/PID 为 `0304:2333` 或旧固件的 `0483:5741`，且接口名为 `trobot bridge`。Bulk 用总线号、设备地址和接口号定位，libusb 再核对设备、接口类型和端点。CDC 只解析已识别的 ACM 控制接口下的 tty，打开前和配置前都核对设备号与接口标识。串口配置和启动参数见[主机用法](../README.md#自动发现和串口配置)。
+自动识别要求 VID/PID 为 `0304:2333` 或旧固件的 `0483:5741`，且接口名为 `trobot bridge`。Bulk 用总线号、设备地址和接口号定位，libusb 再核对设备、接口类型和端点。CDC 只解析已识别的 ACM 控制接口下的 tty，打开前和配置前都核对设备号与接口标识。串口配置见[连接方式](../README.md#连接方式)。
 
 Linux 和 Windows 共用 [USB 直连](../src/device/usb.rs)。显式指定 `--usb` 后，扫描上述两种 VID/PID 的活动配置，匹配类、子类、协议为 `ff/00/00`、备用设置 0、恰有一对 Bulk IN/OUT 的接口。只独占唯一匹配项。一个 CDC 加 WinUSB 的默认组合对应接口 2、OUT 05、IN 84。
 
@@ -36,8 +36,6 @@ Windows 直连用 Win32 COM 口，读写超时 500 ms。Linux 设 raw 模式和 
 
 Linux 上每个需要访问板子的进程通过 SDK 打开设备。同一进程内复用一个 `Board`，按 UID 绑定，使用通道名、方向和载荷长度查找句柄。Rust 直接使用 SDK，C、C++ 和 Python 通过 `libtrobot.so` 使用同一套 IPC。仅运行在上位机的业务数据由相关组件直接交换，目前 daemon 只路由设备通道。
 
-[ROS 2 示例](../README.md#ros-2-模拟底盘) 中，[适配节点](../examples/ros2/bridge.py) 用 `board.subscribe("drive", latest=True)` 订阅轮速，用 `board.sender("cmd")` 持有写权限。定时器调用 `recv(wait=False)`，收到新样本才把 `frame.speed` 发布到 `sensor_msgs/JointState`。[控制节点](../examples/ros2/control.py) 返回 `geometry_msgs/Twist`，适配节点将 `linear.x`、`linear.y` 和 `angular.z` 分别写入 `vx`、`vy`、`rotate`。正式应用需约定单位、坐标系及命令有效期。
-
 以底盘、导航和视觉为例，建议按下面的路径接入。表中业务字段由应用约定。
 
 | 数据 | 生产者和消费者 | 交付方式 |
@@ -55,7 +53,29 @@ Linux 上每个需要访问板子的进程通过 SDK 打开设备。同一进程
 
 控制端按反馈节奏发送，限制未确认的目标数。积压时只保留尚未提交的最新目标，超时走应用的失效策略。设备掉线或 daemon 重启时清待发目标，等原板恢复并收到新反馈后重新获取 Writer。写入队列的容量、设备吞吐和闭环最坏时延要分别验证。
 
-[SDK 调用示例](../examples/common/peer.rs) · [绑定示例](../bindings/README.md) · [带宽测量](../README.md#测链路带宽)
+### ROS 2 模拟底盘
+
+在 Linux 上进入已添加 Bridge 的 TRobot 根目录，编译并启动模拟底盘。
+
+```sh
+mkdir -p tmp
+g++ -std=c++23 -Os -Icomponents/bridge/include -Icomponents/bridge/internal \
+    -Ibsp/include -Icomponents/utils/include components/bridge/sim/chassis.cc \
+    components/bridge/src/bridge.cc components/bridge/src/wire.cc components/utils/src/crc.cc \
+    -lutil -o tmp/trobot-chassis
+./tmp/trobot-chassis
+```
+
+若已启用用户服务，先用 `systemctl --user stop trobotd` 暂停服务。在另一终端运行 `trobotd /dev/pts/2`，将路径换成模拟底盘打印的虚拟串口。看到 `chassis online` 后即可运行 [SDK 示例](../bindings/README.md#持续收发)。
+
+使用 ROS 2 Jazzy 时，在两个终端中分别执行 `source /opt/ros/jazzy/setup.bash`，进入 `trobot_host`。先启动适配节点，看到 `chassis ready` 后在另一终端运行控制节点。
+
+| 命令 | 作用 |
+| --- | --- |
+| `python3 examples/ros2/bridge.py` | 将 `drive` 轮速发布到 `/trobot_demo/joint_states`，将 `/trobot_demo/cmd_vel` 的速度指令写入 `cmd` |
+| `python3 examples/ros2/control.py` | 收到四轮速度后发出一条指令，模拟底盘会打印 `vx=1 vy=0 rotate=-0.5` |
+
+若之前暂停了用户服务，退出前台 `trobotd` 后运行 `systemctl --user start trobotd` 恢复服务。
 
 ## 客户端规则
 
@@ -112,17 +132,27 @@ Host 时间统一取 CLOCK_MONOTONIC。TX 记录 daemon 收到完整消息的时
 
 `trobot_protocol::trobot` 是 Linux 异步客户端。调用 `list()` 可取得名称、UID、在线状态和可选的传输方式。`open_single()` 按唯一在线板的 UID 打开设备。没有在线板时返回 `Error::Offline`，多板在线时返回 `AMBIGUOUS`。用 `open(name)` 或 `open_uid(&uid)` 指定目标。每次打开建立一条连接，返回的 `Board` 和它创建的所有句柄共用连接。
 
-[Wire](../src/trobot.rs) 支持定宽整数、`f32`、`f64` 和定长数值数组。用 [`trobot::wire!`](../README.md#rust-sdk) 声明结构体，字段按声明顺序紧密排列，多字节值用小端序。Rust 绑定检查方向、名称和 `Wire::SIZE`，应用负责对齐板端字段类型与顺序。自定义布局可实现 `Wire`，`encode` 应写满复用的发送区。原始字节用 `[u8; N]`。
+[Wire](../src/trobot.rs) 支持定宽整数、`f32`、`f64` 和定长数值数组。用 [`trobot::wire!`](../examples/common/peer.rs) 声明结构体，字段按声明顺序紧密排列，多字节值用小端序。Rust 绑定检查方向、名称和 `Wire::SIZE`，应用负责对齐板端字段类型与顺序。自定义布局可实现 `Wire`，`encode` 应写满复用的发送区。原始字节用 `[u8; N]`。
 
 ```rust
 use trobot_protocol::trobot;
 
-let board = trobot::open("chassis").await?;
-let mut drive = board.receiver::<Drive>("drive").await?;
-let mut cmd = board.sender::<Command>("cmd").await?;
+trobot::wire! {
+    struct Drive {
+        sample_us: u32,
+        speed: [f32; 4],
+    }
+}
 
-while let Some(state) = drive.recv().await? {
-    cmd.send(&controller.update(state)).await?;
+fn main() -> trobot::Result<()> {
+    trobot::block_on(async {
+        let board = trobot::open_single().await?;
+        let mut drive = board.receiver::<Drive>("drive").await?;
+        if let Some(state) = drive.recv().await? {
+            println!("{} us  {:?}", state.sample_us, state.speed);
+        }
+        drive.close().await
+    })
 }
 ```
 

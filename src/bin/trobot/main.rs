@@ -17,12 +17,15 @@ fn usage() -> String {
     let start = "With trobotd running, try:
   trobot list
   trobot channels --schema
-  trobot echo test --count 3
-  trobot send rx_test ctrl=123
+  trobot stats
+
+For a board publishing drive and receiving cmd:
+  trobot echo drive --count 3
+  trobot send cmd vx=0 vy=0 rotate=0
 
 With one online board, omit BOARD. With several, use a name or UID:
-  trobot channels board
-  trobot echo board/test
+  trobot channels chassis
+  trobot echo chassis/drive
 
 trobot COMMAND                       Share devices through trobotd
   observe [BOARD/]CHANNEL [--raw] [--count N]
@@ -31,8 +34,7 @@ trobot COMMAND                       Share devices through trobotd
     #[cfg(not(target_os = "linux"))]
     let start = "Try:
   trobot COM10
-  trobot COM10 echo test --count 3
-  trobot COM10 send rx_test ctrl=123
+  trobot COM10 stats
 ";
     format!("{start}
 trobot --usb [COMMAND]               Direct USB Bulk
