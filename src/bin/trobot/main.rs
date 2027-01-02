@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use trobot_protocol::device::Message;
 use trobot_protocol::device::direct::{Port, Result};
-use trobot_protocol::device::discovery::{Direction, Progress, parse_uid};
+use trobot_protocol::device::discovery::{Board, Channel, Direction, Progress, parse_uid};
 
 fn usage() -> String {
     #[cfg(target_os = "linux")]
@@ -28,27 +28,31 @@ With one online board, omit BOARD. With several, use a name or UID:
   trobot echo chassis/drive
 
 trobot COMMAND                       Share devices through trobotd
-  observe [BOARD/]CHANNEL [--raw] [--count N]
+  observe [BOARD/]CHANNEL [--raw] [--count N]   watch queued RX commands
   record [BOARD] (--all | tx:NAME rx:NAME ...) [--output FILE] [--count N]
 ";
     #[cfg(not(target_os = "linux"))]
-    let start = "Try:
+    let start = "With USB Bulk (--features usb), try:
+  trobot list
+  trobot channels --schema
+
+With a serial port, try:
   trobot COM10
   trobot COM10 stats
 ";
     format!("{start}
 trobot --usb [COMMAND]               Direct USB Bulk
 trobot [--serial] PORT [--baud RATE] [COMMAND]
-trobot replay FILE
+trobot replay FILE [--schema]         Decode recorded fields with --schema
 
 Commands:
   list
   channels [BOARD] [--schema]
-  echo [BOARD/]CHANNEL [--raw] [--count N]
+  echo [BOARD/]CHANNEL [--raw] [--count N]   read board output (TX)
   bench [--seconds N]                   direct, both directions (default 5 s each)
   bench [BOARD/]CHANNEL [--seconds N]   receive throughput (default 5 s)
   bench --upload [--seconds N]          direct, host to board only
-  send [BOARD/]CHANNEL (FIELD=VALUE ... | --raw HEX)
+  send [BOARD/]CHANNEL (FIELD=VALUE ... | --raw HEX)   write board input (RX)
   stats [BOARD]
 
 PORT is a COM port or a device path. Default handshake tries 2000000 then 115200.
@@ -153,6 +157,30 @@ fn running(count: Option<usize>, seen: usize) -> bool {
     count.is_none_or(|n| seen < n) && !STOP.load(Ordering::Relaxed)
 }
 
+fn write_sample(out: &mut impl Write, line: std::fmt::Arguments<'_>) -> io::Result<()> {
+    match writeln!(out, "{line}") {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+            STOP.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn direct_channel<'a>(board: &'a Board, dir: Direction, name: &str) -> Result<&'a Channel> {
+    board.channels(dir).iter().find(|ch| ch.name == name).ok_or_else(|| {
+        let other = board.channels(opposite(dir)).iter().any(|ch| ch.name == name);
+        format!("{}: {}", board.name, display::missing_channel(dir, name, other)).into()
+    })
+}
+
+fn opposite(dir: Direction) -> Direction {
+    match dir {
+        Direction::Tx => Direction::Rx,
+        Direction::Rx => Direction::Tx,
+    }
+}
+
 fn direct(path: &str, args: &[&str]) -> Result<()> {
     let (baud, args) = match args {
         ["--baud", rate, rest @ ..] if path != "--usb" => (Some(rate.parse()?), rest),
@@ -179,6 +207,9 @@ fn direct(path: &str, args: &[&str]) -> Result<()> {
     match command {
         Command::List => return Ok(()),
         Command::Channels { schema, .. } => {
+            if board.tx.is_empty() && board.rx.is_empty() {
+                display::empty_channels();
+            }
             for dir in [Direction::Tx, Direction::Rx] {
                 for ch in board.channels(dir) {
                     display::channel(dir, ch);
@@ -201,8 +232,7 @@ fn direct(path: &str, args: &[&str]) -> Result<()> {
             bench::bandwidth(&mut port, &mut scan, &board, duration, upload_only)?;
         }
         Command::Send { name, args, .. } => {
-            let ch = board.rx.iter().find(|ch| ch.name == name)
-                .ok_or_else(|| format!("{} has no RX channel {name}", board.name))?;
+            let ch = direct_channel(&board, Direction::Rx, name)?;
             let payload = send::encode(ch, args, || port.schema(&mut scan, Direction::Rx, ch))?;
             let before = port.stats(&mut scan)?;
             port.send(Message { id: ch.id, payload: &payload })?;
@@ -213,8 +243,7 @@ fn direct(path: &str, args: &[&str]) -> Result<()> {
             println!("{name}  {} B  rx_accepted={}", payload.len(), after.rx_accepted);
         }
         Command::Watch { name, dir, raw, count, .. } => {
-            let ch = board.tx.iter().find(|ch| ch.name == name)
-                .ok_or_else(|| format!("{} has no TX channel {name}", board.name))?;
+            let ch = direct_channel(&board, dir, name)?;
             let fields = if raw { Vec::new() } else { port.schema(&mut scan, dir, ch)? };
             listen_for_stop()?;
             let mut sub = scan.subscription(ch, true);
@@ -232,7 +261,7 @@ fn direct(path: &str, args: &[&str]) -> Result<()> {
                         Ok(Progress::Ready(()))
                     })?;
                     if let Progress::Ready(()) = sample {
-                        writeln!(stdout, "{name} {line}")?;
+                        write_sample(&mut stdout, format_args!("{name} {line}"))?;
                         seen += 1;
                     }
                 }
@@ -250,16 +279,19 @@ fn direct(path: &str, args: &[&str]) -> Result<()> {
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if args.is_empty() || args.iter().any(|&arg| matches!(arg, "--help" | "-h")) {
+        println!("{}", usage());
+        return Ok(());
+    }
     match args.as_slice() {
-        [] | ["--help"] | ["-h"] => {
-            println!("{}", usage());
-            Ok(())
-        }
-        ["replay", file] => log::replay(file),
+        ["replay", file] => log::replay(file, false),
+        ["replay", file, "--schema"] => log::replay(file, true),
         #[cfg(target_os = "linux")]
         ["record", rest @ ..] => daemon::record(rest),
         ["--usb", rest @ ..] => direct("--usb", rest),
         ["--serial", path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
+        #[cfg(windows)]
+        ["list" | "channels" | "stats" | "echo" | "send" | "bench" | "observe", ..] => direct("--usb", &args),
         #[cfg(windows)]
         [path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
         #[cfg(target_os = "linux")]

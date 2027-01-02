@@ -5,18 +5,24 @@ from math import ceil, isfinite
 from os import getpid
 from pathlib import Path
 from struct import Struct, error as StructError
-from threading import RLock
-from time import monotonic
+from threading import Lock, RLock
+from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import NamedTuple, Union
 from weakref import WeakSet, finalize
 
 TX, RX = 0, 1
-QUEUE, LATEST = 0, 1
 WENT_OFFLINE, ONLINE, WRITE_FAILED = 0, 1, 2
-OFFLINE, STALE = 5, 7
-DISCONNECTED = -3
+NOT_FOUND, BUSY, OFFLINE, SIZE, STALE = 2, 4, 5, 6, 7
+INVALIDATED, DISCONNECTED = -2, -3
 _AGAIN = -1
+
+# 顺序与 trobot.h 中从 1 开始的字段类型一致。
+_FIELD_TYPES = {
+    "B": "u8", "b": "i8", "H": "u16", "h": "i16", "I": "u32", "i": "i32",
+    "Q": "u64", "q": "i64", "f": "f32", "d": "f64",
+}
+_FIELD_CODES = tuple(_FIELD_TYPES)
 
 
 class Sample(NamedTuple):
@@ -80,25 +86,26 @@ _lib.trobot_schema.argtypes = [
 ]
 _lib.trobot_get_stats.argtypes = [_handle, c.POINTER(Stats)]
 _lib.trobot_poll_event.argtypes = [_handle, c.POINTER(Event)]
-_lib.trobot_receiver_open.argtypes = [_handle, c.c_int, c.c_char_p, c.c_size_t, c.c_int, _out]
-_lib.trobot_sample.argtypes = [_handle, c.c_void_p, c.c_size_t, c.POINTER(_Info), c.c_int]
-_sample_for = getattr(_lib, "trobot_sample_for", None)
-if _sample_for is not None:
-    _sample_for.argtypes = [*_lib.trobot_sample.argtypes[:-1], c.c_uint32]
-_lib.trobot_sender_open.argtypes = [_handle, c.c_char_p, c.c_size_t, _out]
-_lib.trobot_send.argtypes = [_handle, c.c_char_p, c.c_size_t, c.POINTER(c.c_uint32)]
+_lib.trobot_wait_ready.argtypes = [_handle, c.c_uint32, c.POINTER(c.c_size_t)]
+_lib.trobot_subscription_open.argtypes = [
+    _handle, c.c_int, c.c_char_p, c.c_size_t, c.c_size_t, c.POINTER(c.c_size_t), _out,
+]
+_lib.trobot_sample_for.argtypes = [_handle, c.c_void_p, c.c_size_t, c.POINTER(_Info), c.c_uint32]
+_lib.trobot_publisher_open.argtypes = [_handle, c.c_char_p, c.c_size_t, _out]
+_lib.trobot_publish.argtypes = [_handle, c.c_uint32, c.c_char_p, c.c_size_t, c.POINTER(c.c_uint32)]
 _lib.trobot_send_once.argtypes = [
     _handle, c.c_char_p, c.c_uint32, c.c_char_p, c.c_size_t, c.POINTER(c.c_uint32),
 ]
 _lib.trobot_board_close.argtypes = [_handle]
-_lib.trobot_receiver_close.argtypes = [_handle]
-_lib.trobot_sender_close.argtypes = [_handle]
+_lib.trobot_subscription_close.argtypes = [_handle]
+_lib.trobot_publisher_close.argtypes = [_handle]
 
 
 class Error(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, message=None):
         self.code = code
-        super().__init__(f"{_lib.trobot_error_string(code).decode()} ({code})")
+        message = message or _lib.trobot_error_string(code).decode()
+        super().__init__(f"{message} ({code})")
 
 
 def _check(status):
@@ -132,13 +139,14 @@ class _Schema:
             fields.append((field, kind, offset, count))
 
         size, generation = c.c_uint16(), c.c_uint32()
-        _check(board._call(_lib.trobot_schema, direction, _text(name), visit, None,
-                           c.byref(size), c.byref(generation)))
+        status = board._call(_lib.trobot_schema, direction, _text(name), visit, None,
+                             c.byref(size), c.byref(generation))
+        board._check_channel(status, direction, name)
         self.size = size.value
         self.generation = generation.value
         self.fields = {}
         for field, kind, offset, count in fields:
-            code = ("B", "b", "H", "h", "I", "i", "Q", "q", "f", "d")[kind - 1]
+            code = _FIELD_CODES[kind - 1]
             self.fields[field.decode()] = (Struct(f"<{count}{code}"), offset, count)
         self.complete = sum(layout.size for layout, _, _ in self.fields.values()) == self.size
 
@@ -174,17 +182,6 @@ class _Schema:
             except (TypeError, ValueError, OverflowError, StructError) as error:
                 raise ValueError(f"{name}: {error}") from error
         return bytes(data)
-
-
-def _layout(size):
-    layout = size if isinstance(size, Struct) else None
-    if layout is not None:
-        if not layout.format.startswith("<"):
-            raise ValueError("expected a little-endian struct format starting with '<'")
-        size = layout.size
-    if not isinstance(size, int) or not 1 <= size <= 65535:
-        raise ValueError("expected a positive 16-bit channel size")
-    return size, layout
 
 
 def _close(pid, close, ptr):
@@ -233,112 +230,194 @@ class _Handle:
                 exc.add_note(str(error))
 
 
-class Receiver(_Handle):
-    def __init__(self, ptr, size, layout, *, board=None, direction=None, name=None):
-        super().__init__(ptr, _lib.trobot_receiver_close)
-        self._size = size
-        self._layout = layout
+def _deadline(timeout):
+    if timeout is None:
+        return None
+    if not isfinite(timeout) or timeout < 0:
+        raise ValueError("timeout must be finite and non-negative")
+    return monotonic() + timeout
+
+
+def _wait_ms(deadline):
+    # 定期返回 Python 处理 Ctrl+C 或其他线程的 close。
+    if deadline is None:
+        return 200
+    return max(0, ceil(min(0.2, deadline - monotonic()) * 1000))
+
+
+class Subscription(_Handle):
+    def __init__(self, board, direction, name, size, layout, callback, depth):
+        if type(depth) is not int or not 1 <= depth <= c.c_size_t(-1).value:
+            raise ValueError("depth must be a positive integer")
+        if callback is not None and not callable(callback):
+            raise TypeError("expected a callback")
+        ptr, watch = _handle(), c.c_size_t()
+        status = board._call(_lib.trobot_subscription_open, direction, _text(name), size, depth,
+                             c.byref(watch) if callback is not None else None, c.byref(ptr))
+        board._check_channel(status, direction, name, size)
+        super().__init__(ptr, _lib.trobot_subscription_close)
         self._board = board
         self._direction = direction
         self._name = name
-        self._closing = False
-
-    def close(self):
-        self._closing = True
-        super().close()
-
-    def sample(self, *, wait=True, timeout=None):
-        """timeout 以秒计，超时返回 None。默认等到有新样本或通道关闭。"""
-        if wait not in (False, True):
-            raise ValueError("wait must be a boolean")
-        if timeout is not None:
-            if not isfinite(timeout) or timeout < 0:
-                raise ValueError("timeout must be finite and non-negative")
-            if not wait and timeout:
-                raise ValueError("cannot specify a positive timeout with wait=False")
-            if timeout and _sample_for is None:
-                raise RuntimeError("timed reads require an updated libtrobot.so")
-            if timeout == 0:
-                wait = False
-        data = c.create_string_buffer(self._size)
-        info = _Info()
-        if not wait or _sample_for is None:
-            status = self._call(_lib.trobot_sample, data, self._size, c.byref(info), int(wait))
-            if status == _AGAIN:
-                return None
-        else:
-            # 在原生层等数据，空闲时定期让 Python 处理 Ctrl+C 和其他线程的 close。
-            deadline = None if timeout is None else monotonic() + timeout
-            while not self._closing:
-                ms = 200
-                if deadline is not None:
-                    remaining = min(ms / 1000, deadline - monotonic())
-                    ms = max(0, ceil(remaining * 1000))
-                status = self._call(_sample_for, data, self._size, c.byref(info), ms)
-                if status != _AGAIN:
-                    break
-                if deadline is not None and monotonic() >= deadline:
-                    return None
-            else:
-                raise ValueError("closed handle")
-        _check(status)
-        layout = self._layout
-        if self._board is not None:
-            if info.generation != layout.generation:
-                layout = self._board._schema(self._direction, self._name)
-                if info.generation != layout.generation or self._size != layout.size:
-                    raise Error(STALE)
-                self._layout = layout
-            payload = layout.decode(data)
-        else:
-            payload = data.raw if layout is None else layout.unpack(data)
-        return Sample(payload, info.generation, info.host_mono_ns, info.skipped)
-
-    def recv(self, *, wait=True, timeout=None):
-        frame = self.sample(wait=wait, timeout=timeout)
-        return None if frame is None else frame.data
-
-
-class Sender(_Handle):
-    def __init__(self, ptr, layout):
-        super().__init__(ptr, _lib.trobot_sender_close)
+        self._size = size
         self._layout = layout
-
-    def send(self, /, *args, **fields):
-        """返回 trobotd 入队请求号。关闭最后一个 Writer 会撤销尚未提交的指令。"""
-        if isinstance(self._layout, _Schema):
-            return self._send(self._layout.encode(args, fields))
-        return self._send(*args, **fields)
-
-    def _send(self, data):
-        if isinstance(self._layout, Struct):
-            data = self._layout.pack(*data)
-        elif not isinstance(data, bytes):
-            data = memoryview(data).tobytes()
-        request = c.c_uint32()
-        _check(self._call(_lib.trobot_send, data, len(data), c.byref(request)))
-        return request.value
-
-
-class Board(_Handle):
-    def __init__(self, name=None, *, uid=None):
-        if name is not None and uid is not None:
-            raise ValueError("specify only one of name and uid")
-        ptr = _handle()
-        if uid is not None:
-            _check(_lib.trobot_open_uid(_text(uid), c.byref(ptr)))
-        elif name is not None:
-            _check(_lib.trobot_open(_text(name), c.byref(ptr)))
-        else:
-            _check(_lib.trobot_open_single(c.byref(ptr)))
-        super().__init__(ptr, _lib.trobot_board_close)
-        self._schemas = {}
-        self._channels = WeakSet()
+        self._callback = callback
+        self._watch = watch.value
+        self._closing = False
+        if callback is not None:
+            board._callbacks[self._watch] = self
 
     def close(self):
         if self._pid != getpid():
             return
-        with self._lock, ExitStack() as stack:
+        with self._board._lock:
+            self._closing = True
+            self._board._callbacks.pop(self._watch, None)
+            if self._board._readers.get(self._name) is self:
+                del self._board._readers[self._name]
+            self._callback = None
+            super().close()
+
+    def sample(self, *, timeout=None):
+        """返回含时间戳和丢帧数的样本，超时返回 None。"""
+        deadline = _deadline(timeout)
+        data = c.create_string_buffer(self._size)
+        info = _Info()
+        while not self._closing:
+            status = self._call(_lib.trobot_sample_for, data, self._size, c.byref(info),
+                                _wait_ms(deadline))
+            if status == _AGAIN:
+                if deadline is not None and monotonic() >= deadline:
+                    return None
+                continue
+            if status == INVALIDATED:
+                self.close()
+            _check(status)
+            layout = self._layout
+            if isinstance(layout, _Schema):
+                if info.generation != layout.generation:
+                    try:
+                        layout = self._board._schema(self._direction, self._name)
+                    except Error as error:
+                        if error.code not in (DISCONNECTED, OFFLINE, STALE):
+                            raise
+                        layout = None
+                    if layout is None or info.generation != layout.generation:
+                        if deadline is not None and monotonic() >= deadline:
+                            return None
+                        continue
+                    if self._size != layout.size:
+                        raise Error(STALE)
+                    self._layout = layout
+                payload = layout.decode(data)
+            else:
+                payload = data.raw if layout is None else layout.unpack(data)
+            return Sample(payload, info.generation, info.host_mono_ns, info.skipped)
+        raise ValueError("closed subscription")
+
+    def recv(self, *, timeout=None):
+        frame = self.sample(timeout=timeout)
+        return None if frame is None else frame.data
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closing:
+            raise StopIteration
+        return self.recv()
+
+
+class Publisher(_Handle):
+    def __init__(self, board, name, size, layout):
+        ptr = _handle()
+        status = board._call(_lib.trobot_publisher_open, _text(name), size, c.byref(ptr))
+        board._check_channel(status, RX, name, size)
+        super().__init__(ptr, _lib.trobot_publisher_close)
+        self._board = board
+        self._name = name
+        self._layout = layout
+        self._size = size
+
+    def publish(self, /, *args, **fields):
+        """提交新指令并返回入队请求号，重连后按需重新申请写权限。"""
+        layout = self._layout
+        if isinstance(layout, _Schema):
+            layout = self._board._schema(RX, self._name)
+            if layout.size != self._size:
+                raise Error(STALE)
+            generation = layout.generation
+            data = layout.encode(args, fields)
+        else:
+            generation = self._board._generation()
+            if isinstance(layout, Struct):
+                data = layout.pack(*args, **fields)
+            elif len(args) == 1 and not fields:
+                data = args[0] if isinstance(args[0], bytes) else memoryview(args[0]).tobytes()
+            else:
+                raise TypeError("expected one byte buffer")
+        request = c.c_uint32()
+        status = self._call(_lib.trobot_publish, generation, data, len(data), c.byref(request))
+        self._board._check_channel(status, RX, self._name, len(data))
+        return request.value
+
+
+def _wait_open(name, uid, timeout, ptr):
+    deadline = _deadline(timeout)
+    target = _text(name) if name is not None else None
+    hex24 = _text(uid) if uid is not None else None
+    attempt = _lib.trobot_open_for
+    attempt.argtypes = [c.c_char_p, c.c_char_p, c.c_uint32, _out]
+    delay = 0.02
+    status = _AGAIN
+    while True:
+        wait_ms = _wait_ms(deadline)
+        if not wait_ms:
+            break
+        status = attempt(target, hex24, wait_ms, c.byref(ptr))
+        if status not in (DISCONNECTED, OFFLINE, NOT_FOUND, _AGAIN):
+            return status
+        if status != _AGAIN:
+            sleep(min(delay, _wait_ms(deadline) / 1000))
+            delay = min(0.2, delay * 2)
+    if status == _AGAIN:
+        raise Error(DISCONNECTED, "trobotd did not respond before timeout")
+    return status
+
+
+class Board(_Handle):
+    """按名称或 UID 打开板子。timeout 为首次连接的等待秒数，默认只尝试一次。"""
+
+    def __init__(self, name=None, *, uid=None, timeout=0):
+        if name is not None and uid is not None:
+            raise ValueError("specify only one of name and uid")
+        ptr = _handle()
+        if timeout != 0:
+            status = _wait_open(name, uid, timeout, ptr)
+        elif uid is not None:
+            status = _lib.trobot_open_uid(_text(uid), c.byref(ptr))
+        elif name is not None:
+            status = _lib.trobot_open(_text(name), c.byref(ptr))
+        else:
+            status = _lib.trobot_open_single(c.byref(ptr))
+        if status == NOT_FOUND:
+            raise Error(status, f"board {uid or name!r} not found, see trobot.devices()")
+        _check(status)
+        super().__init__(ptr, _lib.trobot_board_close)
+        self._schemas = {}
+        self._channels = WeakSet()
+        self._readers = {}
+        self._callbacks = {}
+        self._on_connect = self._on_disconnect = self._on_write_failed = None
+        self._spinning = Lock()
+        self._waiting = Lock()
+        self._closing = False
+
+    def close(self):
+        if self._pid != getpid():
+            return
+        self._closing = True
+        with self._waiting, self._lock, ExitStack() as stack:
             stack.callback(super().close)
             for channel in list(self._channels):
                 stack.callback(channel.close)
@@ -352,6 +431,50 @@ class Board(_Handle):
 
         _check(self._call(_lib.trobot_channels, visit, None))
         return result
+
+    def schema(self, name, *, direction=None):
+        """返回字段名到类型的映射。收发通道同名时指定 direction="tx" 或 "rx"。"""
+        if direction is None:
+            matches = [ch.direction for ch in self.channels() if ch.name == name]
+            if not matches:
+                raise Error(NOT_FOUND, f"no channel {name!r}, see board.channels()")
+            if len(matches) > 1:
+                raise ValueError(f"{name!r} has both TX and RX, specify direction='tx' or 'rx'")
+            direction = matches[0]
+        if direction in ("tx", TX):
+            direction = TX
+        elif direction in ("rx", RX):
+            direction = RX
+        else:
+            raise ValueError("expected direction='tx' or 'rx'")
+        schema = self._schema(direction, name)
+        result = {}
+        for field, (layout, _, count) in schema.fields.items():
+            kind = _FIELD_TYPES[layout.format[-1]]
+            result[field] = kind if count == 1 else f"{kind}[{count}]"
+        return result
+
+    def _check_channel(self, status, direction, name, size=None):
+        if not status:
+            return
+        if status == BUSY:
+            raise Error(status, f"channel {name!r} busy")
+        if status not in (NOT_FOUND, SIZE):
+            raise Error(status)
+        label = "tx" if direction == TX else "rx"
+        try:
+            sizes = {ch.direction: ch.size for ch in self.channels() if ch.name == name}
+        except (Error, ValueError):
+            raise Error(status) from None
+        if status == SIZE:
+            if label in sizes and size is not None:
+                raise Error(status, f"{name!r} expects {sizes[label]} bytes, got {size}")
+            raise Error(status)
+        if sizes and label not in sizes:
+            if direction == TX:
+                raise Error(status, f"{name!r} is RX, use board.send() or board.observe()")
+            raise Error(status, f"{name!r} is TX, use board.recv() or board.subscribe()")
+        raise Error(status, f"no {label.upper()} channel {name!r}, see board.channels()")
 
     def stats(self):
         stats = Stats()
@@ -384,65 +507,77 @@ class Board(_Handle):
                 self._schemas[direction, name] = schema
             return schema
 
-    def subscribe(self, name, *, latest=False):
-        """订阅板端发布的数据，latest=True 时只保留最新一帧。"""
-        return self.receiver(TX, name, mode=LATEST if latest else QUEUE)
+    def _layout(self, direction, name, size):
+        if size is None:
+            schema = self._schema(direction, name)
+            return schema.size, schema
+        layout = size if isinstance(size, Struct) else None
+        if layout is not None:
+            if not layout.format.startswith("<"):
+                raise ValueError("expected a little-endian struct format starting with '<'")
+            size = layout.size
+        if not isinstance(size, int) or not 1 <= size <= 65535:
+            raise ValueError("expected a positive 16-bit channel size")
+        return size, layout
 
-    def observe(self, name, *, latest=False):
-        """观察已经在 trobotd 入队的指令。"""
-        return self.receiver(RX, name, mode=LATEST if latest else QUEUE)
+    def subscribe(self, name, callback=None, *, depth=1, size=None):
+        """订阅板端数据。回调在调用 spin 的线程执行。"""
+        return self._subscribe(TX, name, callback, depth, size)
+
+    def observe(self, name, callback=None, *, depth=1, size=None):
+        """观察已在 trobotd 入队的指令。"""
+        return self._subscribe(RX, name, callback, depth, size)
+
+    def _subscribe(self, direction, name, callback, depth, size):
+        with self._guard():
+            size, layout = self._layout(direction, name, size)
+            reader = Subscription(self, direction, name, size, layout, callback, depth)
+            self._channels.add(reader)
+            return reader
+
+    def unsubscribe(self, name):
+        """关闭此 Board 在指定 TX 通道上的所有订阅，包括 recv 的缓存。"""
+        with self._guard():
+            for reader in list(self._channels):
+                if isinstance(reader, Subscription) and reader._direction == TX and reader._name == name:
+                    reader.close()
 
     def recv(self, name, *, timeout=None):
-        """订阅并接收一帧。持续读取请使用 subscribe。"""
-        with self.subscribe(name) as reader:
-            return reader.recv(timeout=timeout)
+        """按通道复用深度为 1 的订阅。timeout 以秒计，0 立即检查。"""
+        with self._guard():
+            reader = self._readers.get(name)
+            if reader is None:
+                reader = self.subscribe(name)
+                self._readers[name] = reader
+        return reader.recv(timeout=timeout)
 
     def send(self, name, /, *args, **fields):
         """发送一次，等指令离开 trobotd 的设备队列后返回请求号。"""
         schema = self._schema(RX, name)
         data = schema.encode(args, fields)
         request = c.c_uint32()
-        _check(self._call(_lib.trobot_send_once, _text(name), schema.generation, data, len(data), c.byref(request)))
+        status = self._call(_lib.trobot_send_once, _text(name), schema.generation, data, len(data), c.byref(request))
+        self._check_channel(status, RX, name, len(data))
         return request.value
 
-    def receiver(self, direction=TX, name=None, size=None, mode=QUEUE):
-        """只传通道名时订阅 TX。省略 size 时按板端字段表解码，无字段表则返回 bytes。"""
-        if isinstance(direction, str) and name is None:
-            name, direction = direction, TX
-        if name is None:
-            raise TypeError("missing channel name")
-        if direction not in (TX, RX) or mode not in (QUEUE, LATEST):
-            raise ValueError("invalid direction or mode")
+    def publisher(self, name, *, size=None):
         with self._guard():
-            if size is None:
-                layout = self._schema(direction, name)
-                size = layout.size
-            else:
-                size, layout = _layout(size)
-            ptr = _handle()
-            _check(self._call(_lib.trobot_receiver_open, direction, _text(name), size, mode, c.byref(ptr)))
-            if isinstance(layout, _Schema):
-                reader = Receiver(ptr, size, layout, board=self, direction=direction, name=name)
-                self._channels.add(reader)
-                return reader
-            return Receiver(ptr, size, layout)
+            size, layout = self._layout(RX, name, size)
+            publisher = Publisher(self, name, size, layout)
+            self._channels.add(publisher)
+            return publisher
 
-    def sender(self, name, size=None):
-        with self._guard():
-            if size is None:
-                layout = self._schema(RX, name)
-                size = layout.size
-            else:
-                size, layout = _layout(size)
-            ptr = _handle()
-            _check(self._call(_lib.trobot_sender_open, _text(name), size, c.byref(ptr)))
-            writer = Sender(ptr, layout)
-            if isinstance(layout, _Schema):
-                if self._generation() != layout.generation:
-                    writer.close()
-                    raise Error(STALE)
-                self._channels.add(writer)
-            return writer
+    def on_connect(self, callback):
+        """连接恢复时调用 callback()。"""
+        self._on_connect = callback
+
+    def on_disconnect(self, callback):
+        """设备离线或服务断开时调用 callback()。"""
+        self._on_disconnect = callback
+
+    def on_write_failed(self, callback):
+        """已入队的指令下发失败时调用 callback(request)。"""
+        self._on_write_failed = callback
 
     def poll_event(self):
         event = Event()
@@ -451,3 +586,60 @@ class Board(_Handle):
             return None
         _check(status)
         return event
+
+    def _take_callback(self, watch):
+        if watch:
+            reader = self._callbacks.get(watch)
+            if reader is None:
+                return None
+            data = reader.recv(timeout=0)
+            if data is None:
+                return None
+            return reader._callback, (data,)
+
+        event = self.poll_event()
+        if event is None:
+            return None
+        if event.kind == WRITE_FAILED:
+            if self._on_write_failed is None:
+                raise RuntimeError(f"trobot write {event.request} failed")
+            return self._on_write_failed, (event.request,)
+        callback = self._on_connect if event.kind == ONLINE else self._on_disconnect
+        return callback, ()
+
+    def spin_once(self, timeout=None):
+        """等待并处理一次通知。超时或 Board 关闭时返回 False。"""
+        self._guard()
+        deadline = _deadline(timeout)
+        if not self._spinning.acquire(blocking=False):
+            raise RuntimeError("this board is already spinning")
+        try:
+            ready = c.c_size_t()
+            while not self._closing:
+                with self._waiting:
+                    if self._closing:
+                        return False
+                    status = _lib.trobot_wait_ready(self._ptr, _wait_ms(deadline), c.byref(ready))
+                if status == _AGAIN:
+                    if deadline is not None and monotonic() >= deadline:
+                        return False
+                    continue
+                _check(status)
+                with self._lock:
+                    if self._closing:
+                        return False
+                    item = self._take_callback(ready.value)
+                if item is None:
+                    continue
+                callback, args = item
+                if callback is not None:
+                    callback(*args)
+                return True
+            return False
+        finally:
+            self._spinning.release()
+
+    def spin(self):
+        """在当前线程分发回调，直到 Board 关闭。"""
+        while self.spin_once():
+            pass

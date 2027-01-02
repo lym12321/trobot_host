@@ -40,7 +40,7 @@ trobot channels --schema
 | 查看其他程序发出的指令 | `trobot observe cmd` |
 | 测量轮速通道的接收速率 | `trobot bench drive` |
 | 录制全部通道，按 Ctrl+C 结束 | `trobot record --all --output run.trlog` |
-| 查看录制内容 | `trobot replay run.trlog` |
+| 按字段查看录制内容 | `trobot replay run.trlog --schema` |
 
 多板时指定板名，如 `trobot echo chassis/drive`。板名相同时，用 `trobot list` 列出的 UID 替换板名。
 
@@ -57,7 +57,19 @@ with trobot.Board() as board:
     board.send("cmd", vx=0, vy=0, rotate=0)
 ```
 
-持续收发时，在循环外创建 `board.receiver("drive")` 和 `board.sender("cmd")`。参见 [Python 和 C/C++ SDK](bindings/README.md)、[Rust SDK](docs/host.md#sdk) 和 [ROS 2 示例](docs/host.md#ros-2-模拟底盘)。
+`recv()` 首次读取时订阅，之后每次取最新的未读帧。用 `board.unsubscribe("drive")` 停止接收。
+
+用回调持续打印轮速。
+
+```python
+import trobot
+
+with trobot.Board() as board:
+    board.subscribe("drive", lambda state: print(state.speed))
+    board.spin()
+```
+
+[Python 和 C/C++ SDK](bindings/README.md) · [Rust SDK](docs/host.md#sdk) · [ROS 2 示例](docs/host.md#ros-2-模拟底盘)
 
 ## 连接方式
 
@@ -71,7 +83,7 @@ trobot --usb bench
 systemctl --user start trobotd
 ```
 
-Windows 下用 `cargo run -- COM10` 查看串口设备的通道。USB Bulk 需要 WinUSB 和 `libusb-1.0.dll`，运行 `cargo run --features usb -- --usb`。
+Windows 下用 `cargo run --features usb -- channels --schema` 直连 USB Bulk，需要 WinUSB 和 `libusb-1.0.dll`。串口用 `cargo run -- COM10`。
 
 ## 更新与卸载
 

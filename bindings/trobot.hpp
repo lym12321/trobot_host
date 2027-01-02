@@ -4,7 +4,9 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <concepts>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -12,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace trobot {
@@ -162,6 +165,8 @@ uint32_t validate(const trobot_board *board, int dir, const char *name) {
         if (size != sizeof(T)) throw error(TROBOT_SIZE);
         if (result.bytes != size) throw error(TROBOT_NO_SCHEMA);
         if (!result.valid) throw std::invalid_argument("channel field types or offsets differ from the C++ struct");
+    } else {
+        check(trobot_generation(board, &generation));
     }
     return generation;
 }
@@ -177,7 +182,7 @@ protected:
 
 }
 
-class receiver : public detail::handle<trobot_receiver, trobot_receiver_close> {
+class raw_subscription : public detail::handle<trobot_subscription, trobot_subscription_close> {
 public:
     trobot_sample_info sample(std::span<uint8_t> data) {
         trobot_sample_info info;
@@ -205,26 +210,10 @@ public:
 
 private:
     friend class board;
-    receiver(const trobot_board *board, int dir, const char *name, size_t size, int mode) {
-        trobot_receiver *out;
-        detail::check(trobot_receiver_open(board, dir, name, size, mode, &out));
-        ptr_.reset(out);
-    }
-};
-
-class sender : public detail::handle<trobot_sender, trobot_sender_close> {
-public:
-    uint32_t send(std::span<const uint8_t> data) {
-        uint32_t request;
-        detail::check(trobot_send(ptr_.get(), data.data(), data.size(), &request));
-        return request;
-    }
-
-private:
-    friend class board;
-    sender(const trobot_board *board, const char *name, size_t size) {
-        trobot_sender *out;
-        detail::check(trobot_sender_open(board, name, size, &out));
+    raw_subscription(const trobot_board *board, int dir, const char *name, size_t size, size_t depth,
+                     size_t *watch = nullptr) {
+        trobot_subscription *out;
+        detail::check(trobot_subscription_open(board, dir, name, size, depth, watch, &out));
         ptr_.reset(out);
     }
 };
@@ -235,7 +224,7 @@ struct sample_t : trobot_sample_info {
 };
 
 template <class T>
-class typed_receiver {
+class subscription {
 public:
     sample_t<T> sample() {
         std::array<uint8_t, wire<T>::size> buf;
@@ -265,7 +254,7 @@ public:
 
 private:
     friend class board;
-    typed_receiver(receiver raw, const std::shared_ptr<trobot_board> &board, int dir, const char *name)
+    subscription(raw_subscription raw, const std::shared_ptr<trobot_board> &board, int dir, const char *name)
         : raw_(std::move(raw)), dir_(dir) {
         if constexpr (requires { wire<T>::types; }) {
             board_ = board;
@@ -283,28 +272,73 @@ private:
         }
         return {info, wire<T>::decode(buf)};
     }
-    receiver raw_;
+    raw_subscription raw_;
     std::shared_ptr<trobot_board> board_;
     std::string name_;
     int dir_;
     uint32_t generation_{};
 };
 
-template <class T>
-class typed_sender {
+class raw_publisher : public detail::handle<trobot_publisher, trobot_publisher_close> {
 public:
-    uint32_t send(const T &data) {
+    uint32_t publish(std::span<const uint8_t> data) {
+        return publish(data, generation());
+    }
+
+    void close() {
+        board_.reset();
+        detail::handle<trobot_publisher, trobot_publisher_close>::close();
+    }
+
+private:
+    friend class board;
+    template <class T> friend class publisher;
+
+    raw_publisher(std::shared_ptr<trobot_board> board, const char *name, size_t size)
+        : board_(std::move(board)) {
+        trobot_publisher *out;
+        detail::check(trobot_publisher_open(board_.get(), name, size, &out));
+        ptr_.reset(out);
+    }
+
+    uint32_t generation() const {
+        uint32_t current;
+        detail::check(trobot_generation(board_.get(), &current));
+        return current;
+    }
+
+    uint32_t publish(std::span<const uint8_t> data, uint32_t current) {
+        uint32_t request;
+        detail::check(trobot_publish(ptr_.get(), current, data.data(), data.size(), &request));
+        return request;
+    }
+
+    std::shared_ptr<trobot_board> board_;
+};
+
+template <class T>
+class publisher {
+public:
+    uint32_t publish(const T &data) {
+        if (generation_ != raw_.generation()) {
+            generation_ = detail::validate<T>(raw_.board_.get(), TROBOT_RX, name_.c_str());
+        }
         std::array<uint8_t, wire<T>::size> buf{};
         wire<T>::encode(data, buf);
-        return raw_.send(buf);
+        return raw_.publish(buf, generation_);
     }
 
     void close() { raw_.close(); }
 
 private:
     friend class board;
-    typed_sender(sender raw) : raw_(std::move(raw)) {}
-    sender raw_;
+    publisher(raw_publisher raw, const char *name)
+        : raw_(std::move(raw)), name_(name),
+          generation_(detail::validate<T>(raw_.board_.get(), TROBOT_RX, name)) {}
+
+    raw_publisher raw_;
+    std::string name_;
+    uint32_t generation_;
 };
 
 class board {
@@ -318,7 +352,10 @@ public:
     board &operator=(board &&) = default;
     explicit board(const char *name) : board(name, trobot_open) {}
     static board open_uid(const char *hex24) { return board(hex24, trobot_open_uid); }
-    void close() { ptr_.reset(); }
+    void close() {
+        callbacks_.clear();
+        ptr_.reset();
+    }
 
     connection status() const {
         uint32_t generation;
@@ -329,29 +366,83 @@ public:
         return connection::online;
     }
 
-    trobot::receiver receiver(int dir, const char *name, size_t size, int mode = TROBOT_QUEUE) const {
-        return {ptr_.get(), dir, name, size, mode};
+    raw_subscription subscribe(const char *name, size_t size, size_t depth = 1) const {
+        return {ptr_.get(), TROBOT_TX, name, size, depth};
     }
 
-    trobot::sender sender(const char *name, size_t size) const {
-        return {ptr_.get(), name, size};
+    raw_subscription observe(const char *name, size_t size, size_t depth = 1) const {
+        return {ptr_.get(), TROBOT_RX, name, size, depth};
     }
 
-    template <class T>
-    typed_receiver<T> receiver(const char *name, int mode = TROBOT_QUEUE) const {
-        return {receiver(TROBOT_TX, name, wire<T>::size, mode), ptr_, TROBOT_TX, name};
-    }
-
-    template <class T>
-    typed_receiver<T> observer(const char *name, int mode = TROBOT_QUEUE) const {
-        return {receiver(TROBOT_RX, name, wire<T>::size, mode), ptr_, TROBOT_RX, name};
+    raw_publisher publisher(const char *name, size_t size) const {
+        return {ptr_, name, size};
     }
 
     template <class T>
-    typed_sender<T> sender(const char *name) const {
-        auto writer = sender(name, wire<T>::size);
-        detail::validate<T>(ptr_.get(), TROBOT_RX, name);
-        return {std::move(writer)};
+    subscription<T> subscribe(const char *name, size_t depth = 1) const {
+        return {subscribe(name, wire<T>::size, depth), ptr_, TROBOT_TX, name};
+    }
+
+    template <class T>
+    subscription<T> observe(const char *name, size_t depth = 1) const {
+        return {observe(name, wire<T>::size, depth), ptr_, TROBOT_RX, name};
+    }
+
+    template <class T>
+    trobot::publisher<T> publisher(const char *name) const {
+        return {publisher(name, wire<T>::size), name};
+    }
+
+    template <class T>
+    uint32_t send(const char *name, const T &data) const {
+        const auto generation = detail::validate<T>(ptr_.get(), TROBOT_RX, name);
+        std::array<uint8_t, wire<T>::size> buf{};
+        wire<T>::encode(data, buf);
+        uint32_t request;
+        detail::check(trobot_send_once(ptr_.get(), name, generation, buf.data(), buf.size(), &request));
+        return request;
+    }
+
+    template <class T, class F> requires std::invocable<F &, const T &>
+    size_t subscribe(const char *name, F callback, size_t depth = 1) {
+        return watch<T>(TROBOT_TX, name, std::move(callback), depth);
+    }
+
+    template <class T, class F> requires std::invocable<F &, const T &>
+    size_t observe(const char *name, F callback, size_t depth = 1) {
+        return watch<T>(TROBOT_RX, name, std::move(callback), depth);
+    }
+
+    void unsubscribe(size_t id) { callbacks_.erase(id); }
+    void on_connect(std::function<void()> fn) { connected_ = std::move(fn); }
+    void on_disconnect(std::function<void()> fn) { disconnected_ = std::move(fn); }
+    void on_write_failed(std::function<void(uint32_t)> fn) { write_failed_ = std::move(fn); }
+
+    bool spin_once(std::chrono::milliseconds timeout = std::chrono::milliseconds{UINT32_MAX}) {
+        if (!std::in_range<uint32_t>(timeout.count())) throw std::invalid_argument("invalid timeout");
+        size_t id;
+        const int status = trobot_wait_ready(ptr_.get(), static_cast<uint32_t>(timeout.count()), &id);
+        if (status == TROBOT_AGAIN) return false;
+        detail::check(status);
+        if (id) {
+            // 回调可以退订自己或关闭 Board。
+            auto callback = callbacks_.at(id);
+            return callback->dispatch();
+        }
+        const auto event = poll_event();
+        if (!event) return false;
+        if (event->kind == TROBOT_WRITE_FAILED) {
+            if (!write_failed_) throw std::runtime_error("trobot write " + std::to_string(event->request) + " failed");
+            write_failed_(event->request);
+        } else {
+            auto &fn = event->kind == TROBOT_ONLINE ? connected_ : disconnected_;
+            if (fn) fn();
+        }
+        return true;
+    }
+
+    void spin() {
+        while (ptr_) spin_once();
     }
 
     std::optional<trobot_event> poll_event() {
@@ -363,6 +454,37 @@ public:
     }
 
 private:
+    struct callback {
+        virtual ~callback() = default;
+        virtual bool dispatch() = 0;
+    };
+
+    template <class T, class F>
+    size_t watch(int dir, const char *name, F fn, size_t depth) {
+        struct listener final : callback {
+            subscription<T> reader;
+            F fn;
+
+            listener(subscription<T> reader, F fn) : reader(std::move(reader)), fn(std::move(fn)) {}
+
+            bool dispatch() override {
+                auto frame = reader.try_sample();
+                if (!frame) return false;
+                std::invoke(fn, std::as_const(frame->data));
+                return true;
+            }
+        };
+        size_t id;
+        raw_subscription raw(ptr_.get(), dir, name, wire<T>::size, depth, &id);
+        subscription<T> reader(std::move(raw), ptr_, dir, name);
+        callbacks_.emplace(id, std::make_shared<listener>(std::move(reader), std::move(fn)));
+        return id;
+    }
+
+    std::unordered_map<size_t, std::shared_ptr<callback>> callbacks_;
+    std::function<void()> connected_, disconnected_;
+    std::function<void(uint32_t)> write_failed_;
+
     board(const char *target, decltype(&trobot_open) open) {
         trobot_board *out;
         detail::check(open(target, &out));

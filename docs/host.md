@@ -16,7 +16,7 @@ Linux [自动挂载](../src/bin/trobotd/mount.rs) 启动时先订阅 udev 的 US
 
 自动识别要求 VID/PID 为 `0304:2333` 或旧固件的 `0483:5741`，且接口名为 `trobot bridge`。Bulk 用总线号、设备地址和接口号定位，libusb 再核对设备、接口类型和端点。CDC 只解析已识别的 ACM 控制接口下的 tty，打开前和配置前都核对设备号与接口标识。串口配置见[连接方式](../README.md#连接方式)。
 
-Linux 和 Windows 共用 [USB 直连](../src/device/usb.rs)。显式指定 `--usb` 后，扫描上述两种 VID/PID 的活动配置，匹配类、子类、协议为 `ff/00/00`、备用设置 0、恰有一对 Bulk IN/OUT 的接口。只独占唯一匹配项。一个 CDC 加 WinUSB 的默认组合对应接口 2、OUT 05、IN 84。
+Linux 和 Windows 共用 [USB 直连](../src/device/usb.rs)。Linux 用 `--usb` 直连，Windows 启用 `usb` 特性后默认直连 USB Bulk。直连时扫描上述两种 VID/PID 的活动配置，匹配类、子类、协议为 `ff/00/00`、备用设置 0、恰有一对 Bulk IN/OUT 的接口。只独占唯一匹配项。一个 CDC 加 WinUSB 的默认组合对应接口 2、OUT 05、IN 84。
 
 首次打开、重连或失步后，等旧的 Bulk 请求全部完成或取消，清空本地接收缓存。按设备协议 v1 重置该接口，每一步都要检查结果。
 
@@ -24,13 +24,15 @@ Linux 和 Windows 共用 [USB 直连](../src/device/usb.rs)。显式指定 `--us
 2. 依次对 Bulk OUT、Bulk IN 调用 `libusb_clear_halt()`，同步两端的数据切换位。
 3. 使用新 nonce 发送 HELLO。重置或握手失败时保持离线，下一次从流重置开始。
 
-`trobotd` 为每个 Bulk 接口打开一个 libusb 句柄。枚举和重置完成后，[收发线程](../src/bin/trobotd/usb.rs)分别处理 IN 和 OUT。提交 OUT 时立即唤醒发送线程，主循环通过 `poll` 接收完成事件。管理请求的发送完成事件排在对应回复之前。IN 每次最多 4096 B，空闲等待 2 ms，超时返回的部分字节仍参与组帧。零长度完成忽略。完成队列最多 16 项，满时暂停提交。长度超限或已知 ID 长度错误会终止会话。
+`trobotd` 为每个 Bulk 接口打开一个 libusb 句柄。[收发线程](../src/bin/trobotd/usb.rs)分别处理 IN 和 OUT，主循环通过 `poll` 接收完成事件。管理请求的发送完成事件排在对应回复之前。
+
+直连和 `trobotd` 每次读取最多 2048 B。读满后预挂 4 个 IN 请求，短包后按提交顺序排空预读，忽略零长度包。`trobotd` 收到数据就转发，空闲时每 50 ms 检查一次退出条件，保留在途请求。完成队列最多 16 项，满时暂停提交。长度超限或已知 ID 长度错误会终止会话。
 
 设备写队列按 64 KiB 编码上限容纳 32 条 USB 或 128 条串口命令。USB 同时只向工作线程交出一帧。关闭句柄或断开连接时撤销尚未取走的命令。已取走的 OUT 等传输完成，失败时设备离线并向仍连接的写入方报告 `WRITE_FAILED`。重连使用新的工作线程和解码器。
 
 普通串口只打开指定端口，独占后配置 8N1，关闭软硬件流控。直连的 `Port::open` 先用 2 Mbaud，驱动拒绝该速率或 HELLO 超时后以 115200 重新打开。每次打开都清空输入，先发一个 `00` 结束对端残帧，再发送带新 nonce 的 HELLO。握手成功后，目录查询失败会直接报错。`--baud` 和 `Port::open_at` 固定使用指定速率。`trobotd` 默认使用 115200，连接 2 Mbaud 的 UART 时指定 `--baud 2000000`。
 
-Windows 直连用 Win32 COM 口，读写超时 500 ms。Linux 设 raw 模式和 `CLOCAL | CREAD`，直连阻塞读使用 `VMIN=0`、`VTIME=5`。daemon 用 `poll` 等待非阻塞串口就绪，管理请求超时 500 ms。直连 `echo` 等待首帧或低频样本时允许连续空闲。
+Windows 串口直连用 Win32 COM 口，读写超时 500 ms。Linux 设 raw 模式和 `CLOCAL | CREAD`，直连阻塞读使用 `VMIN=0`、`VTIME=5`。daemon 用 `poll` 等待非阻塞串口就绪，管理请求超时 500 ms。直连 `echo` 等待首帧或低频样本时允许连续空闲。
 
 ## 上位机组件如何协作
 
@@ -51,7 +53,7 @@ Linux 上每个需要访问板子的进程通过 SDK 打开设备。同一进程
 
 闭环应用可以让 MCU 在反馈中携带采样时刻，主机将据此计算的命令连同原采样时刻和命令序号发回。MCU 在应用任务中用同一时钟做无符号时间差，检查来源会话、年龄、顺序和物理范围，采用后再回显序号。主机的 `host_mono_ns` 适合统计本机排队和处理时间。两个时钟需要分别计算时间差。
 
-控制端按反馈节奏发送，限制未确认的目标数。积压时只保留尚未提交的最新目标，超时走应用的失效策略。设备掉线或 daemon 重启时清待发目标，等原板恢复并收到新反馈后重新获取 Writer。写入队列的容量、设备吞吐和闭环最坏时延要分别验证。
+控制端按反馈节奏发送，限制未确认的目标数。积压时只保留尚未提交的最新目标，超时走应用的失效策略。设备掉线或 daemon 重启时清待发目标，等原板恢复并收到新反馈后再发布。SDK 在这次发布时重新申请写权限。
 
 ### ROS 2 模拟底盘
 
@@ -147,7 +149,7 @@ trobot::wire! {
 fn main() -> trobot::Result<()> {
     trobot::block_on(async {
         let board = trobot::open_single().await?;
-        let mut drive = board.receiver::<Drive>("drive").await?;
+        let mut drive = board.subscribe::<Drive>("drive").await?;
         if let Some(state) = drive.recv().await? {
             println!("{} us  {:?}", state.sample_us, state.speed);
         }
@@ -160,30 +162,33 @@ fn main() -> trobot::Result<()> {
 
 | 操作 | 行为 |
 |---|---|
-| `receiver::<T>(name)` | 订阅板端 TX，默认 `Mode::Queue`。用 `receiver_with(name, Mode::Latest)` 只看最新值 |
-| `observer::<T>(name, mode)` | 观察 RX 入队的字节。与 Writer 共存 |
+| `subscribe::<T>(name)` | 订阅板端 TX，默认只保留最新一帧。用 `subscribe_with_depth::<T>(name, depth)` 保留最近多帧 |
+| `observe::<T>(name, depth)` | 观察 RX 已入队的指令 |
 | `record_rx(name, size)` | 按队列录制 RX。离线后用 `take_recorded(generation)` 取完旧会话样本，再用 `board.take_rx_failures(generation)` 取出截至该会话的失败记录 |
 | `stats_after(queued_ns)` | 等到指定时刻及之前的指令离开设备写队列，再向板端查询统计。传 `u64::MAX` 等到 daemon 收到本请求时已入队的全部指令离队 |
 | `recv()`、`sample()` | 前者返回业务值，后者还带 `generation` 和 `host_mono_ns`。普通读者离线时清空旧样本，等待恢复。读句柄失效返回 `None` |
 | `RawReceiver::is_invalidated()` | 刷新目录时检查旧句柄。返回 `true` 时，即使同名同长度通道再次出现，也要重新绑定 |
-| `sender::<T>(name)`、`send(&value)` | 申请 RX 写权限并写入。`send` 返回入队请求号。离线时 Writer 失效，即使同一设备恢复也要重新申请 |
+| `publisher::<T>(name)`、`publish(&value)` | 申请 RX 写权限，发布时返回入队请求号。重连后的首次发布重新申请写权限，其他连接占用时返回 `BUSY` |
 | `send_once(name, data, generation)` | 按编码时的会话编号发送一次，等待指令离开设备队列再释放临时 Writer。Python 的 `board.send` 自动传入字段表所属的会话编号 |
 | `state()`、`event()` | `state` 读取当前状态，`event` 按到达顺序取出状态变化和写失败通知。`WriteFailed` 含原会话、请求号和写句柄 |
+| `subscription.watch()`、`board.ready().await` | 一个分发者等待多个订阅。返回 0 时取事件，返回某个订阅的标识时取一帧。等待本身不消费数据 |
 | `generation()` | 从本地读取在线会话编号。服务断开返回 `Disconnected`，服务可达但板子离线返回 `Offline` |
 | `device().await` | 通过已有连接查询当前板的 UID、名称和传输方式 |
 | `close().await` | 释放本地引用。最后一位使用者等待 daemon 确认。直接丢弃句柄时尽力排队释放 |
 
-同名同类句柄复用一次申请，每个读者独立消费。读者须选择相同模式，模式冲突返回 BUSY。每条连接用两个后台线程分别收发，读者等待数据时仍能处理其他请求。
+同一连接内，同名同方向的订阅共用一次申请。每个订阅独立保留最近 `depth` 帧，满时丢最旧的一帧，按到达顺序读取。深度至少为 1，每个订阅按样本元数据和载荷长度计算容量，上限 256 KiB。`skipped()` 统计本地丢弃的未读样本，含离线时清空的样本。每条连接用两个后台线程分别收发，读者等待数据时仍能处理其他请求。
 
 首次打开失败直接返回错误。成功打开后，若 `trobotd` 断开，查询和写入返回 `Disconnected`。服务恢复后，SDK 在同一条连接上按原 UID 重试 OPEN，等待目标板期间查询和写入返回 `Offline`。
 
-SDK 以原模式恢复名称、方向和长度匹配的订阅、观察和录制。每个 `Board` 的 `generation` 跨 daemon 重启连续递增，字段表随会话刷新。旧 Writer 失效，SDK 不重放在途指令。
+SDK 自动恢复名称、方向和长度匹配的订阅、观察和录制。每个 `Board` 的 `generation` 跨 daemon 重启连续递增，字段表随会话刷新。换代前的写请求不会重发。
 
-每个读者按 256 KiB 除以单条样本的元数据与载荷长度计算队列容量。`Queue` 满时丢新，`Latest` 覆盖未读值。`skipped()` 统计本地丢弃或覆盖，含离线时清空的未读样本。`board.stats().await` 返回设备与 daemon 的统计。每条连接最多有 256 个在途请求和 256 条未读事件。请求满时返回 `Error::Limit`，事件溢出或关闭请求无法排队时断开连接。
+`board.stats().await` 返回设备与 daemon 的统计。每条连接最多有 256 个在途请求和 256 条未读事件。请求满时返回 `Error::Limit`，事件溢出或关闭请求无法排队时断开连接。
 
 收到订阅确认后，若 daemon 发来的 DATA 长度与句柄不符，SDK 终止连接，读操作返回 `Error::Protocol`。即使确认和错误帧紧邻到达，已确认的订阅也会先返回句柄。
 
-运行时才知道尺寸的客户端用 `raw_receiver(dir, name, size, mode)` 或 `raw_sender(name, size)`。读回的 `RawSample` 持有共享字节，写入时校验整帧长度。`read_schema` 的回调接收单个字段的原始响应体，整张表校验成功后才可用于解释样本。同步调用可用 `block_on`。Linux 的 [C ABI、C++20 和 Python 绑定](../bindings/README.md) 共用同一个 SDK。
+运行时才知道尺寸的客户端用 `raw_subscription(dir, name, size, depth)` 和 `raw_publisher(name, size)`。用 `publish(data, generation)` 传入编码前的会话编号。读回的 `RawSample` 持有共享字节，写入时校验整帧长度。
+
+CLI 采集和录制用 `raw_receiver(dir, name, size, mode)` 选择 IPC 模式。`Queue` 满时丢新，`Latest` 覆盖未读值。同一连接的同一通道须使用相同 IPC 模式，按深度订阅使用 `Queue`。`read_schema` 的回调接收单个字段的原始响应体，整张表校验成功后才可用于解释样本。同步调用可用 `block_on`。Linux 的 [C ABI、C++20 和 Python 绑定](../bindings/README.md) 共用同一个 SDK。
 
 ## Recorder
 
@@ -208,6 +213,6 @@ SDK 以原模式恢复名称、方向和长度匹配的订阅、观察和录制�
 
 慢读者可能丢失原始载荷，可查看 `queue_drop` 和 `skipped`。失败通知单独排队，SDK 每条连接最多保留 256 条未取出的 RX 失败通知，超过限额断开连接。`stats` 的 `write_failed` 只统计本连接作为 Writer 的失败次数。独立录制时看 `event … write_failed`。
 
-离线 `trobot replay FILE` 依次校验并打印元数据和十六进制载荷，遇到坏记录、缺少结束记录或总数不符时返回失败并报告字节偏移。
+离线运行 `trobot replay FILE` 查看元数据和十六进制载荷。加 `--schema` 按录制时的字段表显示数值，重连后按新会话的字段表解析。缺少字段表或载荷长度不匹配时显示十六进制。遇到坏记录、缺少结束记录或总数不符时返回失败并报告字节偏移。
 
 板载 Flash 继续独立用于 WARNING、ERROR、复位信息和可选短窗口。上位机断电、daemon 被杀或 USB 脱落时，不能承诺保留未落盘的尾部。要复现控制故障，记录传感器采样时间、控制器状态初值、执行顺序与实际使用的命令，单凭物理报文难以复刻整个闭环。

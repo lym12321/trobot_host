@@ -1,9 +1,14 @@
 use super::{Error, HEADER, Message, USB_LIMIT};
-use std::ffi::{c_int, c_void};
+use std::cell::UnsafeCell;
+use std::ffi::{c_int, c_long, c_void};
 use std::io;
 use std::ptr::null_mut;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
-const FRAME: usize = HEADER + USB_LIMIT;
+pub const FRAME: usize = HEADER + USB_LIMIT;
+const IN_DEPTH: usize = 4;
 
 pub fn matches_id(vendor: u16, product: u16) -> bool {
     matches!((vendor, product), (0x0304, 0x2333) | (0x0483, 0x5741))
@@ -92,6 +97,20 @@ struct Endpoint {
 
 type Ptr = *mut c_void;
 
+#[repr(C)]
+struct Transfer {
+    handle: Ptr, flags: u8, endpoint: u8, kind: u8, timeout: u32,
+    status: c_int, length: c_int, actual: c_int,
+    callback: unsafe extern "system" fn(*mut Transfer),
+    result: *const AtomicI32, buffer: *mut u8, iso_packets: c_int,
+}
+
+#[repr(C)]
+struct Timeval {
+    seconds: c_long,
+    micros: c_long,
+}
+
 #[cfg_attr(target_os = "linux", link(name = "libusb-1.0.so.0", modifiers = "+verbatim"))]
 #[cfg_attr(windows, link(name = "libusb-1.0", kind = "raw-dylib"))]
 unsafe extern "system" {
@@ -115,6 +134,12 @@ unsafe extern "system" {
     fn libusb_clear_halt(handle: Ptr, endpoint: u8) -> c_int;
     fn libusb_bulk_transfer(handle: Ptr, endpoint: u8, data: *mut u8, len: c_int,
                             actual: *mut c_int, timeout: u32) -> c_int;
+    fn libusb_alloc_transfer(iso_packets: c_int) -> *mut Transfer;
+    fn libusb_submit_transfer(transfer: *mut Transfer) -> c_int;
+    fn libusb_cancel_transfer(transfer: *mut Transfer) -> c_int;
+    fn libusb_free_transfer(transfer: *mut Transfer);
+    fn libusb_handle_events_timeout_completed(ctx: Ptr, timeout: *const Timeval, done: *mut c_int) -> c_int;
+    fn libusb_handle_events_completed(ctx: Ptr, done: *mut c_int) -> c_int;
 }
 
 fn check(operation: &str, status: c_int) -> io::Result<()> {
@@ -185,14 +210,86 @@ pub struct Address {
     pub interface: u8,
 }
 
-pub struct Port {
-    _context: Context,
-    handle: Ptr,
-    pipes: Pipes,
+// 回调也可能在同步 OUT 的线程中运行。0 表示在途，正数是长度 + 1（含 ZLP），负数是传输错误。
+unsafe extern "system" fn complete(transfer: *mut Transfer) {
+    let transfer = unsafe { &*transfer };
+    let result = if transfer.status == 0 { transfer.actual + 1 } else { -transfer.status };
+    unsafe { &*transfer.result }.store(result, Ordering::Release);
 }
 
-// libusb 允许同一设备并发同步传输。端点配置只读，收发各用独立缓冲区，
-// 引用存活期间 Drop 无法释放接口或关闭上下文。
+struct Input {
+    transfer: *mut Transfer,
+    result: AtomicI32,
+    bytes: UnsafeCell<[u8; FRAME]>,
+}
+
+impl Input {
+    fn submit(&self) -> io::Result<()> {
+        self.result.store(0, Ordering::Relaxed);
+        let rc = unsafe { libusb_submit_transfer(self.transfer) };
+        if rc != 0 {
+            self.result.store(-1, Ordering::Relaxed);
+        }
+        check("submit IN", rc)
+    }
+
+    fn wait(&self, context: &Context, timeout_ms: u32) -> io::Result<Option<usize>> {
+        const INTERRUPTED: c_int = -10;
+        let start = Instant::now();
+        loop {
+            let result = self.result.load(Ordering::Acquire);
+            if result > 0 {
+                return Ok(Some((result - 1) as usize));
+            }
+            if result < 0 {
+                let reason = match -result {
+                    1 => "transfer failed",
+                    2 => "timed out",
+                    3 => "cancelled",
+                    4 => "endpoint stalled",
+                    5 => "device disconnected",
+                    6 => "packet overflow",
+                    _ => "unknown transfer status",
+                };
+                return Err(io::Error::other(format!("libusb bulk IN: {reason} ({})", -result)));
+            }
+
+            // 获取 libusb 事件锁后再检查完成标志，避免漏掉 OUT 线程处理的完成事件。
+            let rc = if timeout_ms == 0 {
+                unsafe { libusb_handle_events_completed(context.0, self.result.as_ptr()) }
+            } else {
+                let Some(left) = Duration::from_millis(timeout_ms.into()).checked_sub(start.elapsed()) else {
+                    return Ok(None);
+                };
+                let timeout = Timeval {
+                    seconds: left.as_secs() as c_long,
+                    micros: left.subsec_micros() as c_long,
+                };
+                unsafe { libusb_handle_events_timeout_completed(context.0, &timeout, self.result.as_ptr()) }
+            };
+            if rc != INTERRUPTED {
+                check("IN events", rc)?;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReadQueue {
+    head: usize,
+    pending: usize,
+    streaming: bool,
+}
+
+pub struct Port {
+    context: Context,
+    handle: Ptr,
+    pipes: Pipes,
+    reads: Vec<Input>,
+    queue: Mutex<ReadQueue>,
+}
+
+// IN 由 queue 串行消费，收到完成信号后才能读缓冲区。OUT 只读句柄和端点号。
 #[cfg(target_os = "linux")]
 unsafe impl Sync for Port {}
 
@@ -261,12 +358,33 @@ impl Port {
             unsafe { libusb_close(handle) };
             return Err(io::Error::other(format!("libusb claim interface {interface}: {claim}")));
         }
-        let port = Self { _context: context, handle, pipes };
+        let mut port = Self {
+            context, handle, pipes, reads: Vec::with_capacity(IN_DEPTH), queue: Mutex::default(),
+        };
         check("reset stream", unsafe {
             libusb_control_transfer(handle, 0x41, 0x52, 0, interface.into(), null_mut(), 0, 1000)
         })?;
         check("clear OUT", unsafe { libusb_clear_halt(handle, port.pipes.output) })?;
         check("clear IN", unsafe { libusb_clear_halt(handle, port.pipes.input) })?;
+        // 一次读一个完整 Bridge 块。全部分配完再借出指针，直到取消完成都不移动。
+        for _ in 0..IN_DEPTH {
+            let transfer = unsafe { libusb_alloc_transfer(0) };
+            if transfer.is_null() {
+                return Err(io::ErrorKind::OutOfMemory.into());
+            }
+            port.reads.push(Input {
+                transfer, result: AtomicI32::new(-1), bytes: UnsafeCell::new([0; FRAME]),
+            });
+        }
+        for read in &port.reads {
+            unsafe {
+                read.transfer.write(Transfer {
+                    handle, flags: 0, endpoint: port.pipes.input, kind: 2, timeout: 0,
+                    status: 0, length: FRAME as c_int, actual: 0, callback: complete,
+                    result: &read.result, buffer: read.bytes.get().cast(), iso_packets: 0,
+                });
+            }
+        }
         Ok(port)
     }
 
@@ -284,24 +402,46 @@ impl Port {
         Ok(())
     }
 
-    /// 超时也可能带回部分数据。空完成（包括 ZLP）只结束本次传输。
-    pub fn receive(&self, buf: &mut [u8; 4096], timeout_ms: u32) -> io::Result<usize> {
-        const TIMEOUT: c_int = -7;
-        let mut actual = 0;
-        let rc = unsafe {
-            libusb_bulk_transfer(self.handle, self.pipes.input, buf.as_mut_ptr(), buf.len() as c_int,
-                                 &mut actual, timeout_ms)
-        };
-        if rc != TIMEOUT {
-            check("bulk IN", rc)?;
+    /// buf 至少容纳 FRAME 字节。按提交顺序交付，等待超时保留在途请求。
+    pub fn receive(&self, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
+        if buf.len() < FRAME {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        Ok(actual as usize)
+        let mut queue = self.queue.lock().unwrap();
+        // 连续满块才预读。短包之后自然排空，避免纯上传时 IN 轮询占用总线。
+        let depth = if queue.streaming { IN_DEPTH } else { 1 };
+        while queue.pending < depth {
+            self.reads[(queue.head + queue.pending) % IN_DEPTH].submit()?;
+            queue.pending += 1;
+        }
+        let read = &self.reads[queue.head];
+        let Some(len) = read.wait(&self.context, timeout_ms)? else {
+            return Ok(0);
+        };
+        let bytes = unsafe { &*read.bytes.get() };
+        buf[..len].copy_from_slice(&bytes[..len]);
+        queue.head = (queue.head + 1) % IN_DEPTH;
+        queue.pending -= 1;
+        queue.streaming = len == FRAME;
+        Ok(len)
     }
 }
 
 impl Drop for Port {
     fn drop(&mut self) {
         unsafe {
+            // cancel 只发起取消。即便取消与完成竞争，也要等每个回调交还缓冲区。
+            for read in &self.reads {
+                if read.result.load(Ordering::Acquire) == 0 {
+                    libusb_cancel_transfer(read.transfer);
+                }
+            }
+            for read in &self.reads {
+                while read.result.load(Ordering::Acquire) == 0 {
+                    libusb_handle_events_completed(self.context.0, read.result.as_ptr());
+                }
+                libusb_free_transfer(read.transfer);
+            }
             libusb_release_interface(self.handle, self.pipes.interface.into());
             libusb_close(self.handle);
         }

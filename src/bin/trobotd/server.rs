@@ -17,7 +17,6 @@ use trobot_protocol::ipc::{self, BUSY, Frame, INVALID, IO, Mode, NOT_FOUND, OFFL
 use trobot_protocol::trobot::now_ns;
 
 const SIZE: u16 = 6;
-const STALE: u16 = 7;
 const LIMIT: u16 = 9;
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -90,7 +89,7 @@ impl Port {
             Acquire(name) => (Role::Writer, name, Mode::Queue),
             Write { generation: written, handle, data } => {
                 if written != generation {
-                    return Err(STALE);
+                    return Err(ipc::STALE);
                 }
                 let h = client.handles.iter().find(|h| h.role == Role::Writer && h.number == handle)
                     .ok_or(BUSY)?;

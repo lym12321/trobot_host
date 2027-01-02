@@ -1,4 +1,7 @@
 """把 Bridge 的 PTY 模拟底盘接到 ROS 2。"""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.executors import ExternalShutdownException
@@ -12,33 +15,20 @@ def main():
     node = rclpy.create_node("trobot_bridge", namespace="trobot_demo")
     joints = node.create_publisher(JointState, "joint_states", 1)
     try:
-        with trobot.Board(uid="0034002E3438511535313039") as board:
-            drive = board.subscribe("drive", latest=True)
-            cmd = None
+        with ThreadPoolExecutor(max_workers=1) as worker, trobot.Board(uid="0034002E3438511535313039", timeout=5) as board:
+            cmd = board.publisher("cmd")
+            ready = Event()
+            log = node.get_logger()
 
-            def publish_drive():
-                nonlocal cmd
-                while (event := board.poll_event()) is not None:
-                    if event.kind == trobot.WENT_OFFLINE:
-                        if cmd is not None:
-                            cmd.close()
-                            cmd = None
-                        reason = "trobotd disconnected" if board.status == "disconnected" else "chassis offline"
-                        node.get_logger().warning(f"{reason}, waiting for feedback")
-                    elif event.kind == trobot.WRITE_FAILED:
-                        node.get_logger().error(f"cmd request {event.request} failed")
+            def disconnected():
+                ready.clear()
+                reason = "trobotd disconnected" if board.status == "disconnected" else "chassis offline"
+                log.warning(f"{reason}, waiting for feedback")
 
-                try:
-                    frame = drive.recv(wait=False)
-                    if frame is None:
-                        return
-                    if cmd is None:
-                        cmd = board.sender("cmd")
-                        node.get_logger().info("chassis ready")
-                except trobot.Error as error:
-                    if error.code not in (trobot.DISCONNECTED, trobot.OFFLINE, trobot.STALE):
-                        raise
-                    return
+            def publish_drive(frame):
+                if not ready.is_set():
+                    ready.set()
+                    log.info("chassis ready")
                 msg = JointState()
                 # 模拟板的 sample_us 从启动计时，这里标记 ROS 侧读到样本的时刻。
                 msg.header.stamp = node.get_clock().now().to_msg()
@@ -47,19 +37,28 @@ def main():
                 joints.publish(msg)
 
             def send_cmd(msg):
-                if cmd is None:
+                if not ready.is_set():
                     return
                 try:
-                    cmd.send(vx=msg.linear.x, vy=msg.linear.y, rotate=msg.angular.z)
+                    cmd.publish(vx=msg.linear.x, vy=msg.linear.y, rotate=msg.angular.z)
                 except trobot.Error as error:
-                    if error.code not in (trobot.DISCONNECTED, trobot.OFFLINE):
+                    if error.code == trobot.BUSY:
+                        log.warning("cmd already in use", throttle_duration_sec=1.0)
+                    elif error.code not in (trobot.DISCONNECTED, trobot.OFFLINE, trobot.STALE):
                         raise
 
-            node.create_timer(0.01, publish_drive)
+            board.on_disconnect(disconnected)
+            board.on_write_failed(lambda request: log.error(f"cmd request {request} failed"))
+            board.subscribe("drive", publish_drive)
             node.create_subscription(Twist, "cmd_vel", send_cmd, 1)
-            rclpy.spin(node)
+            spin = worker.submit(board.spin)
+            rclpy.spin_until_future_complete(node, spin)
+            if spin.done():
+                spin.result()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except trobot.Error as error:
+        raise SystemExit(f"trobot_bridge: {error}") from None
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

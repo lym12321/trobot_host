@@ -1,6 +1,6 @@
-use super::{Command, Result, display, listen_for_stop, log::Log, parse_count, running, send};
+use super::{Command, Result, display, listen_for_stop, log::Log, parse_count, running, send, write_sample};
 use std::future::poll_fn;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use trobot_protocol::device::discovery::parse_uid;
@@ -52,8 +52,9 @@ fn open(target: Option<&str>) -> Result<Board> {
 pub fn channel(board: &Board, dir: Direction, name: &str) -> Result<Channel> {
     match block_on(board.channel(dir, name)) {
         Err(trobot::Error::Status(ipc::NOT_FOUND)) => {
-            let label = if dir == Direction::Tx { "TX" } else { "RX" };
-            Err(format!("no {label} channel '{name}', see 'trobot channels {}'", display::uid(&board.uid())).into())
+            let other = block_on(board.channel(super::opposite(dir), name)).is_ok();
+            let message = display::missing_channel(dir, name, other);
+            Err(format!("{message}, see 'trobot channels {}'", display::uid(&board.uid())).into())
         }
         result => Ok(result?),
     }
@@ -74,13 +75,18 @@ pub fn run(command: Command<'_>) -> Result<()> {
         }
         Command::Channels { board, schema } => {
             let board = open(board)?;
+            let mut empty = true;
             for dir in [Direction::Tx, Direction::Rx] {
                 for ch in block_on(board.channels(dir))? {
+                    empty = false;
                     display::channel(dir, &ch);
                     if schema {
                         display::schema(&block_on(board.schema(dir, &ch))?);
                     }
                 }
+            }
+            if empty {
+                display::empty_channels();
             }
         }
         Command::Stats(target) => {
@@ -103,14 +109,11 @@ pub fn run(command: Command<'_>) -> Result<()> {
             let generation = board.generation()?;
             let ch = channel(&board, Direction::Rx, name)?;
             let payload = send::encode(&ch, args, || Ok(block_on(board.schema(Direction::Rx, &ch))?))?;
-            let mut writer = match block_on(board.raw_sender(name, payload.len())) {
+            let mut writer = match block_on(board.raw_publisher(name, payload.len())) {
                 Err(trobot::Error::Status(ipc::BUSY)) => return Err(format!("{name}: writer busy").into()),
                 result => result?,
             };
-            if board.generation()? != generation {
-                return Err(trobot::Error::Offline.into());
-            }
-            let request = block_on(writer.send(&payload))?;
+            let request = block_on(writer.publish(&payload, generation))?;
             // 关闭 Writer 会撤销排队指令。等到 daemon 收到统计请求时已入队的指令全部离队。
             let stats = block_on(board.stats_after(u64::MAX))
                 .map_err(|e| format!("write {request} unconfirmed: {e}"))?;
@@ -432,7 +435,7 @@ fn stream(
                     record_sample(log, track, sample)?;
                 } else {
                     display::payload(&mut line, &track.fields, &sample.data);
-                    writeln!(stdout, "{} {} {line}", track.ch.name, sample.host_mono_ns)?;
+                    write_sample(&mut stdout, format_args!("{} {} {line}", track.ch.name, sample.host_mono_ns))?;
                 }
                 seen += 1;
             }

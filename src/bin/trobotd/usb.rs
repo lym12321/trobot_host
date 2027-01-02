@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
-use trobot_protocol::device::usb::{Address, Port};
+use trobot_protocol::device::usb::{Address, FRAME, Port};
 
 pub enum Event {
     Ready,
@@ -43,7 +43,7 @@ impl Worker {
     pub fn start(address: Address) -> io::Result<Self> {
         let (wake, notify) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
-        // 最多缓存 16 次 4 KiB IN 完成。先投递事件，再唤醒 poll。
+        // 先投递事件，再唤醒 poll。
         let (tx, events) = mpsc::sync_channel(16);
         let (kick, requests) = mpsc::sync_channel(1);
         let out = Arc::new(Mutex::new(None));
@@ -121,9 +121,10 @@ fn transfer(
             }
         };
         thread::Builder::new().name("usb-out".into()).spawn_scoped(scope, send)?;
-        let mut buf = [0; 4096];
+        let mut buf = [0; FRAME];
         while out.strong_count() != 0 {
-            let input = match port.receive(&mut buf, 2) {
+            // IN 完成即返回，空闲超时只用于检查 Worker 是否已退出。
+            let input = match port.receive(&mut buf, 50) {
                 Ok(0) => continue,
                 Ok(n) => Ok(Event::Input(buf[..n].to_vec())),
                 Err(e) => Err(e),

@@ -231,7 +231,7 @@ impl Client {
         let result = if self.output.len() == 1 {
             self.socket.write(&front.bytes[front.sent..])
         } else {
-            // 4096 B 最多完成 820 条 5 B USB 消息。Linux IOV_MAX 允许一次写 1024 段。
+            // 2048 B 最多完成 410 条 5 B USB 消息。Linux IOV_MAX 允许一次写 1024 段。
             let mut batch = [IoSlice::new(&[]); 1024];
             let n = self.output.len().min(batch.len());
             for (slice, p) in batch.iter_mut().zip(&self.output) {

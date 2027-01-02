@@ -15,6 +15,19 @@ pub fn channel(dir: Direction, ch: &Channel) {
     println!("{label} {}  {}  {} B", ch.id, ch.name, ch.size);
 }
 
+pub fn empty_channels() {
+    eprintln!("board online, no channels registered by the firmware");
+}
+
+pub fn missing_channel(dir: Direction, name: &str, other: bool) -> String {
+    match (dir, other) {
+        (Direction::Tx, true) => format!("'{name}' is RX (board input), use send to write or observe via trobotd"),
+        (Direction::Rx, true) => format!("'{name}' is TX (board output), use echo"),
+        (Direction::Tx, false) => format!("no TX channel '{name}'"),
+        (Direction::Rx, false) => format!("no RX channel '{name}'"),
+    }
+}
+
 pub fn schema(fields: &[Field]) {
     if fields.is_empty() {
         println!("  NO_SCHEMA");

@@ -2,7 +2,7 @@ use super::{Result, STOP, display, listen_for_stop};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use trobot_protocol::device::direct::Port;
-use trobot_protocol::device::discovery::{Board, Channel, Discovery, Progress, Stats};
+use trobot_protocol::device::discovery::{Board, Channel, Direction, Discovery, Progress, Stats};
 use trobot_protocol::device::{Error, Message, SERIAL_LIMIT, USB_LIMIT};
 
 const BENCH_ID: u16 = u16::MAX;
@@ -112,10 +112,10 @@ fn bench_request(port: &mut Port, scan: &mut Discovery, count: u16) -> Result<()
 }
 
 pub fn direct(port: &mut Port, scan: &mut Discovery, board: &Board, name: &str, duration: Duration) -> Result<()> {
-    let ch = board.tx.iter().find(|ch| ch.name == name);
-    if ch.is_none() && name != "stream" {
-        return Err(format!("{} has no TX channel {name}", board.name).into());
-    }
+    let ch = match super::direct_channel(board, Direction::Tx, name) {
+        Err(_) if name == "stream" => None,
+        result => Some(result?),
+    };
     receive(port, scan, board, ch, duration)
 }
 
@@ -250,7 +250,7 @@ fn upload(port: &mut Port, scan: &mut Discovery, board: &Board, sink: &Channel, 
 
 #[cfg(target_os = "linux")]
 pub fn shared(board: trobot_protocol::trobot::Board, name: &str, duration: Duration) -> Result<()> {
-    use trobot_protocol::trobot::{self, Direction, Mode, block_on, block_on_until};
+    use trobot_protocol::trobot::{self, Mode, block_on, block_on_until};
 
     listen_for_stop()?;
     let generation = board.generation()?;

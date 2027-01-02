@@ -28,7 +28,6 @@ impl Read for Link {
             }
             #[cfg(any(target_os = "linux", feature = "usb"))]
             Self::Usb(port) => {
-                let buf: &mut [u8; 4096] = buf.try_into().map_err(|_| io::ErrorKind::InvalidInput)?;
                 let start = Instant::now();
                 while let Some(left) = Duration::from_millis(500).checked_sub(start.elapsed()) {
                     let n = port.receive(buf, left.as_millis().max(1) as u32)?;
@@ -61,10 +60,10 @@ impl Port {
     fn connect(path: &str, baud: Option<Baud>) -> Result<(Self, Discovery, Board)> {
         if path == "--usb" {
             #[cfg(not(any(target_os = "linux", feature = "usb")))]
-            return Err("build with --features usb to use --usb".into());
+            return Err("USB Bulk requires a build with --features usb, or specify a COM port for serial".into());
             #[cfg(any(target_os = "linux", feature = "usb"))]
             {
-                let io = BufReader::with_capacity(4096, Link::Usb(usb::Port::open()?));
+                let io = BufReader::with_capacity(usb::FRAME, Link::Usb(usb::Port::open()?));
                 let port = Self { io, rx: Codec::Usb(usb::Rx::default()), consumed: 0 };
                 return port.discover(Discovery::fresh(USB_LIMIT)?)?.ok_or_else(|| "USB HELLO timed out".into());
             }

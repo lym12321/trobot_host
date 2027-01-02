@@ -23,12 +23,14 @@ pub fn encode(ch: &Channel, args: &[&str], schema: impl FnOnce() -> Result<Vec<F
     fields.sort_unstable_by_key(|field| field.offset);
     let mut data = Vec::with_capacity(size);
     let incomplete = "schema does not cover the entire payload, use --raw HEX";
-    for field in fields {
+    for field in &fields {
         if data.len() != usize::from(field.offset) {
             return Err(incomplete.into());
         }
-        let value = values.remove(field.name.as_str())
-            .ok_or_else(|| format!("missing field {}", field.name))?;
+        let value = values.remove(field.name.as_str()).ok_or_else(|| {
+            let expected = fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+            format!("{}: missing field {} (expected {expected})", ch.name, field.name)
+        })?;
         if value.split(',').count() != usize::from(field.count) {
             return Err(format!("{} expects {} values", field.name, field.count).into());
         }

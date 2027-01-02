@@ -1,6 +1,6 @@
 use std::future::poll_fn;
 use std::task::Poll::{Pending, Ready};
-use trobot_protocol::trobot::{self, Board, Error, Event, Mode, Receiver};
+use trobot_protocol::trobot::{self, Board, Error, Event, Subscription};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -14,7 +14,7 @@ trobot::wire! {
 type Command = [f32; 3];
 
 async fn next(
-    board: &mut Board, drive: &mut Receiver<Drive>, mut observer: Option<&mut Receiver<Command>>,
+    board: &mut Board, drive: &mut Subscription<Drive>, mut observer: Option<&mut Subscription<Command>>,
 ) -> Result<()> {
     poll_fn(|cx| {
         if let Ready(event) = board.poll_event(cx) {
@@ -50,16 +50,16 @@ async fn next(
 async fn peer(watch: bool) -> Result<()> {
     let mut board = trobot::open("chassis").await?;
     if watch {
-        let mut cmd = board.observer::<Command>("cmd", Mode::Queue).await?;
-        let mut drive = board.receiver::<Drive>("drive").await?;
+        let mut cmd = board.observe::<Command>("cmd", 32).await?;
+        let mut drive = board.subscribe::<Drive>("drive").await?;
         loop {
             next(&mut board, &mut drive, Some(&mut cmd)).await?;
         }
     }
 
-    let mut cmd = board.sender::<Command>("cmd").await?;
-    let mut drive = board.receiver::<Drive>("drive").await?;
-    cmd.send(&[1.0, 0.0, -0.5]).await?;
+    let mut cmd = board.publisher::<Command>("cmd").await?;
+    let mut drive = board.subscribe::<Drive>("drive").await?;
+    cmd.publish(&[1.0, 0.0, -0.5]).await?;
     for _ in 0..3 {
         next(&mut board, &mut drive, None).await?;
     }

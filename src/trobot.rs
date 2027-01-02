@@ -47,6 +47,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Offline => f.write_str("device offline"),
             Self::Disconnected => f.write_str("trobotd disconnected"),
+            Self::Status(ipc::STALE) => f.write_str("device session changed"),
             Self::Status(ipc::AMBIGUOUS) => {
                 f.write_str("ambiguous board name, use the UID from trobot list")
             }
@@ -268,7 +269,12 @@ impl Board {
             .find(|dev| dev.uid == self.uid && dev.online).ok_or(Error::Offline)
     }
 
-    pub fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event>> {
+    /// 等待回调订阅或连接事件，0 表示有事件。每个 Board 由一个调用者分发。
+    pub async fn ready(&self) -> Result<usize> {
+        poll_fn(|cx| self.session.lock().unwrap().poll_ready(cx)).await
+    }
+
+    pub fn poll_event(&self, cx: &mut Context<'_>) -> Poll<Result<Event>> {
         self.session.lock().unwrap().poll_event(cx)
     }
 
@@ -350,53 +356,53 @@ impl Board {
         }
     }
 
-    pub async fn receiver<T: Wire>(&self, name: &str) -> Result<Receiver<T>> {
-        self.receiver_with(name, Mode::Queue).await
+    pub async fn subscribe<T: Wire>(&self, name: &str) -> Result<Subscription<T>> {
+        self.subscribe_with_depth(name, 1).await
     }
 
-    pub async fn receiver_with<T: Wire>(&self, name: &str, mode: Mode) -> Result<Receiver<T>> {
-        let raw = self.raw_receiver(Direction::Tx, name, T::SIZE, mode).await?;
-        Ok(Receiver { raw, ty: PhantomData })
+    pub async fn subscribe_with_depth<T: Wire>(&self, name: &str, depth: usize) -> Result<Subscription<T>> {
+        let raw = self.raw_subscription(Direction::Tx, name, T::SIZE, depth).await?;
+        Ok(Subscription { raw, ty: PhantomData })
     }
 
     /// 观察 daemon 已入队的 RX 指令。
-    pub async fn observer<T: Wire>(&self, name: &str, mode: Mode) -> Result<Receiver<T>> {
-        let raw = self.raw_receiver(Direction::Rx, name, T::SIZE, mode).await?;
-        Ok(Receiver { raw, ty: PhantomData })
+    pub async fn observe<T: Wire>(&self, name: &str, depth: usize) -> Result<Subscription<T>> {
+        let raw = self.raw_subscription(Direction::Rx, name, T::SIZE, depth).await?;
+        Ok(Subscription { raw, ty: PhantomData })
     }
 
-    pub async fn sender<T: Wire>(&self, name: &str) -> Result<Sender<T>> {
+    pub async fn publisher<T: Wire>(&self, name: &str) -> Result<Publisher<T>> {
         let handle = Handle::bind(&self.session, Role::Writer, name, Mode::Queue, T::SIZE).await?;
-        Ok(Sender { handle, buf: vec![0; T::SIZE], ty: PhantomData })
+        Ok(Publisher { handle, buf: vec![0; T::SIZE], ty: PhantomData })
+    }
+
+    pub async fn raw_subscription(
+        &self, dir: Direction, name: &str, size: usize, depth: usize,
+    ) -> Result<RawReceiver> {
+        let handle = Handle::subscribe(&self.session, Role::reader(dir), name, size, depth).await?;
+        Ok(RawReceiver { handle })
     }
 
     /// 按目录中的长度绑定。Tx 订阅板端数据，Rx 观察 daemon 已入队的写入。
     pub async fn raw_receiver(
         &self, dir: Direction, name: &str, size: usize, mode: Mode,
     ) -> Result<RawReceiver> {
-        let role = match dir {
-            Direction::Tx => Role::Tx,
-            Direction::Rx => Role::Observer,
-        };
-        let handle = Handle::bind(&self.session, role, name, mode, size).await?;
+        let handle = Handle::bind(&self.session, Role::reader(dir), name, mode, size).await?;
         Ok(RawReceiver { handle })
     }
 
-    pub async fn raw_sender(&self, name: &str, size: usize) -> Result<RawSender> {
+    pub async fn raw_publisher(&self, name: &str, size: usize) -> Result<RawPublisher> {
         let handle = Handle::bind(&self.session, Role::Writer, name, Mode::Queue, size).await?;
-        Ok(RawSender { handle, size })
+        Ok(RawPublisher { handle, size })
     }
 
     /// 单次写入。只在编码时的会话提交，等指令离开设备队列再释放写权限。
     pub async fn send_once(&self, name: &str, data: &[u8], generation: u32) -> Result<u32> {
-        let mut writer = self.raw_sender(name, data.len()).await?;
-        if self.generation()? != generation {
-            return Err(Error::Offline);
-        }
-        let request = writer.send(data).await?;
+        let mut writer = self.raw_publisher(name, data.len()).await?;
+        let request = writer.publish(data, generation).await?;
         self.stats_after(u64::MAX).await?;
         if self.generation()? != generation {
-            return Err(Error::Offline);
+            return Err(Error::Status(ipc::STALE));
         }
         writer.close().await?;
         Ok(request)
@@ -421,6 +427,11 @@ pub struct RawReceiver {
 pub type RawSample = Sample<Arc<[u8]>>;
 
 impl RawReceiver {
+    /// 注册到 Board::ready，返回当前读者的非零标识。
+    pub fn watch(&mut self) -> usize {
+        self.handle.watch()
+    }
+
     /// 重连时通道匹配或订阅失败后，旧句柄永久失效。
     pub fn is_invalidated(&self) -> bool {
         self.handle.is_invalidated()
@@ -449,17 +460,17 @@ impl RawReceiver {
     }
 }
 
-pub struct RawSender {
+pub struct RawPublisher {
     handle: Handle,
     size: usize,
 }
 
-impl RawSender {
-    pub async fn send(&mut self, data: &[u8]) -> Result<u32> {
+impl RawPublisher {
+    pub async fn publish(&mut self, data: &[u8], generation: u32) -> Result<u32> {
         if data.len() != self.size {
             return Err(Error::Size { expected: self.size, actual: data.len() });
         }
-        self.handle.write(data).await
+        self.handle.write(data, generation).await
     }
 
     pub async fn close(self) -> Result<()> {
@@ -467,12 +478,17 @@ impl RawSender {
     }
 }
 
-pub struct Receiver<T> {
+pub struct Subscription<T> {
     raw: RawReceiver,
     ty: PhantomData<T>,
 }
 
-impl<T: Wire> Receiver<T> {
+impl<T: Wire> Subscription<T> {
+    /// 与 Board::ready 配合使用。每次就绪后读取一帧。
+    pub fn watch(&mut self) -> usize {
+        self.raw.watch()
+    }
+
     /// 返回 None 表示通道已失效。跨设备重连时保留仍然匹配的通道。
     pub async fn recv(&mut self) -> Result<Option<T>> {
         Ok(self.sample().await?.map(|s| s.data))
@@ -503,17 +519,18 @@ impl<T: Wire> Receiver<T> {
     }
 }
 
-pub struct Sender<T> {
+pub struct Publisher<T> {
     handle: Handle,
     buf: Vec<u8>,
     ty: PhantomData<T>,
 }
 
-impl<T: Wire> Sender<T> {
+impl<T: Wire> Publisher<T> {
     /// 成功时返回入队请求号，可与 WriteFailed 对照。
-    pub async fn send(&mut self, data: &T) -> Result<u32> {
+    pub async fn publish(&mut self, data: &T) -> Result<u32> {
+        let generation = self.handle.generation()?;
         data.encode(&mut self.buf);
-        self.handle.write(&self.buf).await
+        self.handle.write(&self.buf, generation).await
     }
 
     pub async fn close(self) -> Result<()> {

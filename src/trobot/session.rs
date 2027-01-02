@@ -69,6 +69,13 @@ pub(super) enum Role {
 }
 
 impl Role {
+    pub fn reader(dir: super::Direction) -> Self {
+        match dir {
+            super::Direction::Tx => Self::Tx,
+            super::Direction::Rx => Self::Observer,
+        }
+    }
+
     fn bind(self, name: &str, mode: Mode) -> Op<'_> {
         match self {
             Self::Tx => Op::Subscribe { name, mode },
@@ -82,6 +89,9 @@ impl Role {
 #[derive(Default)]
 struct User {
     queue: VecDeque<Packet>,
+    // depth 为 0 时按原始采集队列的字节预算丢新，订阅则保留最近 depth 帧。
+    depth: usize,
+    watched: bool,
     skipped: u64,
     waker: Option<Waker>,
 }
@@ -90,6 +100,36 @@ impl User {
     fn discard(&mut self) {
         self.skipped += self.queue.len() as u64;
         self.queue.clear();
+    }
+}
+
+#[derive(Default)]
+struct Ready {
+    readers: VecDeque<usize>,
+    waker: Option<Waker>,
+}
+
+impl Ready {
+    fn push(&mut self, id: usize, wake: &mut Vec<Waker>) {
+        self.readers.push_back(id);
+        wake.extend(self.waker.take());
+    }
+
+    fn remove(&mut self, id: usize) {
+        if self.readers.front() == Some(&id) {
+            self.readers.pop_front();
+        } else {
+            self.readers.retain(|&other| other != id);
+        }
+    }
+
+    fn consumed(&mut self, id: usize, user: &User) {
+        if user.watched {
+            self.remove(id);
+            if !user.queue.is_empty() {
+                self.readers.push_back(id);
+            }
+        }
     }
 }
 
@@ -103,22 +143,32 @@ struct Binding {
 }
 
 impl Binding {
-    fn finish(&mut self, result: Result<u32>, wake: &mut Vec<Waker>) {
+    fn finish(&mut self, result: Result<u32>, ready: &mut Ready, wake: &mut Vec<Waker>) {
         self.bound = Some(result);
-        for user in self.users.values_mut() {
+        for (&id, user) in &mut self.users {
             if self.role != Role::Recorder {
                 user.discard();
+            }
+            if user.watched && result.is_err() {
+                ready.remove(id);
+                ready.push(id, wake);
             }
             wake.extend(user.waker.take());
         }
     }
 
-    fn deliver(&mut self, generation: u32, host_mono_ns: u64, data: &[u8], wake: &mut Vec<Waker>) {
+    fn deliver(
+        &mut self, generation: u32, host_mono_ns: u64, data: &[u8], ready: &mut Ready, wake: &mut Vec<Waker>,
+    ) {
         let sample = Sample { generation, host_mono_ns, data: Arc::<[u8]>::from(data) };
         let limit = DATA_BUDGET / (size_of_val(&sample) + data.len());
-        for user in self.users.values_mut() {
-            if self.mode == Mode::Latest && !user.queue.is_empty() {
-                user.discard();
+        for (&id, user) in &mut self.users {
+            if user.queue.is_empty() && user.watched {
+                ready.push(id, wake);
+            }
+            if user.depth != 0 && user.queue.len() == user.depth {
+                user.queue.pop_front();
+                user.skipped += 1;
             } else if user.queue.len() >= limit {
                 user.skipped += 1;
                 continue;
@@ -141,6 +191,7 @@ pub(super) struct Session {
     events: VecDeque<Event>,
     rx_failures: VecDeque<RxFailure>,
     event_waker: Option<Waker>,
+    ready: Ready,
     next_request: u32,
     next_user: usize,
     pending: HashMap<u32, Pending>,
@@ -275,7 +326,7 @@ impl Session {
         }
         self.bindings.retain(|_, binding| {
             if binding.bound.is_none() && binding.size == 0 {
-                binding.finish(Err(error), wake);
+                binding.finish(Err(error), &mut self.ready, wake);
             } else if matches!(binding.bound, Some(Ok(_))) {
                 // 保留已确认的读通道及其长度，旧 daemon 的句柄只能用于旧连接。
                 binding.bound = None;
@@ -297,15 +348,17 @@ impl Session {
         }
         session.error = Some(error);
         session.tx = None;
+        wake.extend(session.ready.waker.take());
         if let Some(socket) = session.socket.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
         for (_, pending) in session.pending.drain() {
             pending.finish(Err(error), &mut wake);
         }
-        for binding in session.bindings.values_mut() {
+        let Session { bindings, ready, .. } = &mut *session;
+        for binding in bindings.values_mut() {
             // 订阅 ACK 和损坏的首帧可能连续到达。保留已完成的申请结果。
-            binding.finish(binding.bound.unwrap_or(Err(error)), &mut wake);
+            binding.finish(binding.bound.unwrap_or(Err(error)), ready, &mut wake);
         }
         wake.extend(session.event_waker.take());
         drop(session);
@@ -327,6 +380,18 @@ impl Session {
             return Err(Error::Offline);
         }
         Ok(state.generation)
+    }
+
+    pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize>> {
+        if !self.events.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.state()?;
+        if let Some(&id) = self.ready.readers.front() {
+            return Poll::Ready(Ok(id));
+        }
+        self.ready.waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     pub fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event>> {
@@ -397,7 +462,7 @@ impl Session {
                 Op::Subscribed { handle, size } | Op::Observed { handle, size }
                 | Op::Acquired { handle, size } if handle != 0 && size != 0 => {
                     if restoring && binding.size != usize::from(size) {
-                        binding.finish(Err(Error::Invalidated), wake);
+                        binding.finish(Err(Error::Invalidated), &mut self.ready, wake);
                         if binding.users.is_empty() {
                             self.bindings.remove(&request);
                         }
@@ -414,7 +479,7 @@ impl Session {
                 Op::SubscribeError(s) | Op::ObserveError(s) | Op::AcquireError(s) => Err(status(s)),
                 _ => return Err(Error::Protocol),
             };
-            binding.finish(bound, wake);
+            binding.finish(bound, &mut self.ready, wake);
             if binding.users.is_empty() {
                 self.release(request, Weak::new())?;
             }
@@ -488,7 +553,7 @@ impl Session {
                             if binding.role == Role::Writer || data.len() != binding.size {
                                 return Err(Error::Protocol);
                             }
-                            binding.deliver(generation, host_mono_ns, data, wake);
+                            binding.deliver(generation, host_mono_ns, data, &mut self.ready, wake);
                             break;
                         }
                     }
@@ -502,9 +567,12 @@ impl Session {
                     for binding in self.bindings.values_mut() {
                         // 尚未确认的 ACQUIRE 仍要接收对应的回复。
                         if binding.role == Role::Writer && matches!(binding.bound, Some(Ok(_))) {
-                            binding.finish(Err(Error::Offline), wake);
+                            binding.finish(Err(Error::Offline), &mut self.ready, wake);
                         } else if binding.role != Role::Recorder {
-                            for user in binding.users.values_mut() {
+                            for (&id, user) in &mut binding.users {
+                                if user.watched && !user.queue.is_empty() {
+                                    self.ready.remove(id);
+                                }
                                 user.discard();
                             }
                         }
@@ -515,7 +583,7 @@ impl Session {
             Op::Invalidated(handle) => {
                 for binding in self.bindings.values_mut() {
                     if binding.bound == Some(Ok(handle)) {
-                        binding.finish(Err(Error::Invalidated), wake);
+                        binding.finish(Err(Error::Invalidated), &mut self.ready, wake);
                         break;
                     }
                 }
@@ -547,6 +615,7 @@ impl Session {
         }
         self.events.push_back(event);
         wake.extend(self.event_waker.take());
+        wake.extend(self.ready.waker.take());
         Ok(())
     }
 
@@ -584,6 +653,25 @@ impl Handle {
     pub async fn bind(
         session: &Shared, role: Role, name: &str, mode: Mode, expected: usize,
     ) -> Result<Self> {
+        Self::open(session, role, name, mode, expected, usize::from(mode == Mode::Latest)).await
+    }
+
+    pub async fn subscribe(
+        session: &Shared, role: Role, name: &str, expected: usize, depth: usize,
+    ) -> Result<Self> {
+        if depth == 0 || expected == 0 || expected > u16::MAX as usize {
+            return Err(Error::Status(ipc::INVALID));
+        }
+        if depth > DATA_BUDGET / (size_of::<Packet>() + expected) {
+            return Err(Error::Limit);
+        }
+        // 同一 IPC 订阅可服务多种深度，在本地为各读者独立保留历史。
+        Self::open(session, role, name, Mode::Queue, expected, depth).await
+    }
+
+    async fn open(
+        session: &Shared, role: Role, name: &str, mode: Mode, expected: usize, depth: usize,
+    ) -> Result<Self> {
         let (handle, generation) = {
             let mut s = session.lock().unwrap();
             let generation = s.generation()?;
@@ -604,7 +692,7 @@ impl Handle {
             };
             s.next_user += 1;
             let user = s.next_user;
-            s.bindings.get_mut(&key).unwrap().users.insert(user, User::default());
+            s.bindings.get_mut(&key).unwrap().users.insert(user, User { depth, ..User::default() });
             (Self { session: session.clone(), key, user }, generation)
         };
         let actual = poll_fn(|cx| {
@@ -625,17 +713,39 @@ impl Handle {
         Ok(handle)
     }
 
+    pub fn watch(&mut self) -> usize {
+        let mut s = self.session.lock().unwrap();
+        let binding = s.bindings.get_mut(&self.key).unwrap();
+        let user = binding.users.get_mut(&self.user).unwrap();
+        if user.watched {
+            return self.user;
+        }
+        user.watched = true;
+        if !user.queue.is_empty() || matches!(binding.bound, Some(Err(_))) {
+            s.ready.readers.push_back(self.user);
+            let wake = s.ready.waker.take();
+            drop(s);
+            if let Some(waker) = wake {
+                waker.wake();
+            }
+        }
+        self.user
+    }
+
     pub fn poll_sample(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Packet>>> {
         let mut s = self.session.lock().unwrap();
         s.state()?;
-        let binding = s.bindings.get_mut(&self.key).unwrap();
-        match binding.bound {
-            Some(Err(Error::Invalidated)) => return Poll::Ready(Ok(None)),
-            Some(Err(error)) => return Poll::Ready(Err(error)),
-            _ => {}
-        }
+        let Session { bindings, ready, .. } = &mut *s;
+        let binding = bindings.get_mut(&self.key).unwrap();
         let user = binding.users.get_mut(&self.user).unwrap();
+        if let Some(Err(error)) = binding.bound {
+            if user.watched {
+                ready.remove(self.user);
+            }
+            return Poll::Ready(if error == Error::Invalidated { Ok(None) } else { Err(error) });
+        }
         if let Some(sample) = user.queue.pop_front() {
+            ready.consumed(self.user, user);
             return Poll::Ready(Ok(Some(sample)));
         }
         user.waker = Some(cx.waker().clone());
@@ -653,21 +763,47 @@ impl Handle {
 
     pub fn take_recorded(&mut self, generation: u32) -> Option<Packet> {
         let mut s = self.session.lock().unwrap();
-        let binding = s.bindings.get_mut(&self.key).unwrap();
+        let Session { bindings, ready, .. } = &mut *s;
+        let binding = bindings.get_mut(&self.key).unwrap();
         let user = binding.users.get_mut(&self.user).unwrap();
         if binding.role == Role::Recorder && user.queue.front()?.generation == generation {
-            return user.queue.pop_front();
+            let sample = user.queue.pop_front();
+            ready.consumed(self.user, user);
+            return sample;
         }
         None
     }
 
-    pub async fn write(&self, data: &[u8]) -> Result<u32> {
+    pub fn generation(&self) -> Result<u32> {
+        self.session.lock().unwrap().generation()
+    }
+
+    pub async fn write(&mut self, data: &[u8], expected: u32) -> Result<u32> {
+        // 只在用户提交新指令时重新申请写权。已提交的 WRITE 永远不重试。
         let answer = Arc::default();
-        {
-            let mut s = self.session.lock().unwrap();
-            let generation = s.generation()?.wrapping_sub(s.generation_offset);
-            let handle = s.bindings[&self.key].bound.ok_or(Error::Offline)??;
-            s.issue(Op::Write { generation, handle, data }, Arc::downgrade(&answer))?;
+        let mut renewed = None;
+        loop {
+            let name = {
+                let mut s = self.session.lock().unwrap();
+                if s.generation()? != expected {
+                    return Err(Error::Status(ipc::STALE));
+                }
+                let writer = renewed.as_ref().unwrap_or(self);
+                let binding = &s.bindings[&writer.key];
+                match binding.bound.ok_or(Error::Offline)? {
+                    Ok(handle) => {
+                        let generation = expected.wrapping_sub(s.generation_offset);
+                        s.issue(Op::Write { generation, handle, data }, Arc::downgrade(&answer))?;
+                        break;
+                    }
+                    Err(Error::Offline) if renewed.is_none() => binding.name.clone(),
+                    Err(error) => return Err(error),
+                }
+            };
+            renewed = Some(Self::bind(&self.session, Role::Writer, &name, Mode::Queue, data.len()).await?);
+        }
+        if let Some(writer) = renewed {
+            *self = writer;
         }
         match wait(answer).await? {
             Reply::Written(request) => Ok(request),
@@ -681,7 +817,9 @@ impl Handle {
         }
         let mut s = self.session.lock().unwrap();
         let key = std::mem::take(&mut self.key);
-        s.bindings.get_mut(&key).unwrap().users.remove(&self.user);
+        if s.bindings.get_mut(&key).unwrap().users.remove(&self.user).unwrap().watched {
+            s.ready.remove(self.user);
+        }
         s.release(key, answer)
     }
 
@@ -864,6 +1002,70 @@ mod tests {
         let Poll::Ready(Ok(mut reader)) = bind.as_mut().poll(&mut cx) else { panic!() };
         assert!(matches!(reader.poll_sample(&mut cx), Poll::Ready(Err(Error::Protocol))));
         crate::trobot::block_on(reader.close()).unwrap();
+    }
+
+    #[test]
+    fn readers_keep_independent_history_and_rotate_when_ready() {
+        let (shared, rx) = connected();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut bind = Box::pin(Handle::subscribe(&shared, Role::Tx, "drive", 1, 2));
+        assert!(bind.as_mut().poll(&mut cx).is_pending());
+        let bytes = rx.try_recv().unwrap();
+        let request = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap().request;
+        deliver(&shared, request, Op::Subscribed { handle: 7, size: 1 });
+        let Poll::Ready(Ok(mut history)) = bind.as_mut().poll(&mut cx) else { panic!() };
+        let mut latest = crate::trobot::block_on(Handle::subscribe(&shared, Role::Tx, "drive", 1, 1)).unwrap();
+        assert!(rx.try_recv().is_err());
+        let ready = |cx: &mut Context<'_>| shared.lock().unwrap().poll_ready(cx);
+        let first = history.watch();
+        assert!(ready(&mut cx).is_pending());
+        for i in 1..=3 {
+            deliver(&shared, 0, Op::Data { generation: 1, handle: 7, host_mono_ns: i, data: &[1] });
+        }
+        let second = latest.watch();
+        assert_eq!(ready(&mut cx), Poll::Ready(Ok(first)));
+        let Poll::Ready(Ok(Some(frame))) = history.poll_sample(&mut cx) else { panic!() };
+        assert_eq!((frame.host_mono_ns, history.skipped()), (2, 1));
+        assert_eq!(ready(&mut cx), Poll::Ready(Ok(second)));
+        let Poll::Ready(Ok(Some(frame))) = latest.poll_sample(&mut cx) else { panic!() };
+        assert_eq!((frame.host_mono_ns, latest.skipped()), (3, 2));
+        assert_eq!(ready(&mut cx), Poll::Ready(Ok(first)));
+        drop(history);
+        assert!(ready(&mut cx).is_pending());
+        deliver(&shared, 0, Op::Data { generation: 1, handle: 7, host_mono_ns: 4, data: &[1] });
+        deliver(&shared, 0, Op::State { generation: 2, online: false });
+        assert_eq!(ready(&mut cx), Poll::Ready(Ok(0)));
+        assert!(shared.lock().unwrap().poll_event(&mut cx).is_ready());
+        assert!(ready(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn publisher_reacquires_only_for_a_fresh_command() {
+        let (shared, rx) = connected();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut bind = Box::pin(Handle::bind(&shared, Role::Writer, "cmd", Mode::Queue, 1));
+        assert!(bind.as_mut().poll(&mut cx).is_pending());
+        let bytes = rx.try_recv().unwrap();
+        let request = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap().request;
+        deliver(&shared, request, Op::Acquired { handle: 7, size: 1 });
+        let Poll::Ready(Ok(mut writer)) = bind.as_mut().poll(&mut cx) else { panic!() };
+        deliver(&shared, 0, Op::State { generation: 2, online: false });
+        deliver(&shared, 0, Op::State { generation: 2, online: true });
+        assert_eq!(crate::trobot::block_on(writer.write(&[1], 1)), Err(Error::Status(ipc::STALE)));
+        assert!(rx.try_recv().is_err());
+        let mut write = Box::pin(writer.write(&[2], 2));
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        let bytes = rx.try_recv().unwrap();
+        let frame = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(frame.op, Op::Acquire("cmd"));
+        deliver(&shared, frame.request, Op::Acquired { handle: 8, size: 1 });
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        let bytes = rx.try_recv().unwrap();
+        let frame = Frame::decode(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(frame.op, Op::Write { generation: 2, handle: 8, data: &[2] });
+        deliver(&shared, frame.request, Op::Written);
+        assert_eq!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(frame.request)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

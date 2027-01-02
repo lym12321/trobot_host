@@ -5,7 +5,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use trobot_protocol::device::discovery::{format_uid, parse_uid};
 use trobot_protocol::trobot::{
-    self, Board, Direction, Error, Event, Mode, RawReceiver, RawSender, block_on, block_on_until,
+    self, Board, Direction, Error, Event, RawReceiver, RawPublisher, block_on, block_on_until,
 };
 
 const INVALID: c_int = 1;
@@ -40,8 +40,8 @@ extern "C" fn trobot_error_string(code: c_int) -> *const c_char {
         INVALID => c"invalid argument or closed handle",
         2 => c"board or channel not found",
         3 => c"multiple matching boards, specify a unique name or UID",
-        4 => c"writer busy or conflicting receiver mode",
-        5 => c"device offline or writer expired",
+        4 => c"channel busy",
+        5 => c"device offline",
         SIZE => c"payload size mismatch",
         7 => c"stale generation",
         8 => c"schema unavailable",
@@ -117,6 +117,29 @@ unsafe extern "C" fn trobot_open_uid(hex24: *const c_char, out: *mut *mut Board)
         let hex = unsafe { text(hex24)? };
         let uid = parse_uid(hex).ok_or(INVALID)?;
         block_on(trobot::open_uid(&uid)).map_err(status)
+    };
+    unsafe { create(out, open) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_open_for(
+    name: *const c_char, hex24: *const c_char, timeout_ms: u32, out: *mut *mut Board,
+) -> c_int {
+    let open = || {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+        let attempt = async {
+            let board = match (name.is_null(), hex24.is_null()) {
+                (true, true) => trobot::open_single().await,
+                (false, true) => trobot::open(unsafe { text(name)? }).await,
+                (true, false) => {
+                    let uid = parse_uid(unsafe { text(hex24)? }).ok_or(INVALID)?;
+                    trobot::open_uid(&uid).await
+                }
+                (false, false) => return Err(INVALID),
+            };
+            board.map_err(status)
+        };
+        block_on_until(attempt, deadline).unwrap_or(Err(AGAIN))
     };
     unsafe { create(out, open) }
 }
@@ -232,7 +255,7 @@ struct BoardEvent {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn trobot_poll_event(board: Option<&mut Board>, out: *mut BoardEvent) -> c_int {
+unsafe extern "C" fn trobot_poll_event(board: Option<&Board>, out: *mut BoardEvent) -> c_int {
     call(|| {
         let board = board.ok_or(INVALID)?;
         if out.is_null() {
@@ -254,6 +277,20 @@ unsafe extern "C" fn trobot_poll_event(board: Option<&mut Board>, out: *mut Boar
     })
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn trobot_wait_ready(board: Option<&Board>, timeout_ms: u32, out: *mut usize) -> c_int {
+    call(|| {
+        let board = board.ok_or(INVALID)?;
+        if out.is_null() {
+            return Err(INVALID);
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+        let id = block_on_until(board.ready(), deadline).ok_or(AGAIN)?.map_err(status)?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
+}
+
 struct Channel<T> {
     raw: T,
     size: usize,
@@ -267,20 +304,18 @@ struct SampleInfo {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn trobot_receiver_open(
-    board: Option<&Board>, dir: c_int, name: *const c_char, size: usize, mode: c_int,
-    out: *mut *mut Channel<RawReceiver>,
+unsafe extern "C" fn trobot_subscription_open(
+    board: Option<&Board>, dir: c_int, name: *const c_char, size: usize, depth: usize,
+    watch: *mut usize, out: *mut *mut Channel<RawReceiver>,
 ) -> c_int {
     let open = || {
         let board = board.ok_or(INVALID)?;
         let name = unsafe { text(name)? };
         let dir = direction(dir)?;
-        let mode = match mode {
-            0 => Mode::Queue,
-            1 => Mode::Latest,
-            _ => return Err(INVALID),
-        };
-        let raw = block_on(board.raw_receiver(dir, name, size, mode)).map_err(status)?;
+        let mut raw = block_on(board.raw_subscription(dir, name, size, depth)).map_err(status)?;
+        if !watch.is_null() {
+            unsafe { watch.write(raw.watch()) };
+        }
         Ok(Channel { raw, size })
     };
     unsafe { create(out, open) }
@@ -347,21 +382,21 @@ unsafe fn sample(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn trobot_sender_open(
-    board: Option<&Board>, name: *const c_char, size: usize, out: *mut *mut Channel<RawSender>,
+unsafe extern "C" fn trobot_publisher_open(
+    board: Option<&Board>, name: *const c_char, size: usize, out: *mut *mut Channel<RawPublisher>,
 ) -> c_int {
     let open = || {
         let board = board.ok_or(INVALID)?;
         let name = unsafe { text(name)? };
-        let raw = block_on(board.raw_sender(name, size)).map_err(status)?;
+        let raw = block_on(board.raw_publisher(name, size)).map_err(status)?;
         Ok(Channel { raw, size })
     };
     unsafe { create(out, open) }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn trobot_send(
-    sender: Option<&mut Channel<RawSender>>, data: *const u8, size: usize, request: *mut u32,
+unsafe extern "C" fn trobot_publish(
+    sender: Option<&mut Channel<RawPublisher>>, generation: u32, data: *const u8, size: usize, request: *mut u32,
 ) -> c_int {
     call(|| {
         let sender = sender.ok_or(INVALID)?;
@@ -372,7 +407,7 @@ unsafe extern "C" fn trobot_send(
             return Err(INVALID);
         }
         let data = unsafe { std::slice::from_raw_parts(data, size) };
-        let id = block_on(sender.raw.send(data)).map_err(status)?;
+        let id = block_on(sender.raw.publish(data, generation)).map_err(status)?;
         unsafe { request.write(id) };
         Ok(())
     })
@@ -397,7 +432,7 @@ unsafe extern "C" fn trobot_send_once(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn trobot_receiver_close(receiver: Option<Box<Channel<RawReceiver>>>) -> c_int {
+extern "C" fn trobot_subscription_close(receiver: Option<Box<Channel<RawReceiver>>>) -> c_int {
     call(|| match receiver {
         Some(receiver) => block_on(receiver.raw.close()).map_err(status),
         None => Ok(()),
@@ -405,7 +440,7 @@ extern "C" fn trobot_receiver_close(receiver: Option<Box<Channel<RawReceiver>>>)
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn trobot_sender_close(sender: Option<Box<Channel<RawSender>>>) -> c_int {
+extern "C" fn trobot_publisher_close(sender: Option<Box<Channel<RawPublisher>>>) -> c_int {
     call(|| match sender {
         Some(sender) => block_on(sender.raw.close()).map_err(status),
         None => Ok(()),

@@ -252,14 +252,17 @@ impl Device {
     }
 
     fn read(&mut self, clients: &mut [Client], uid: &mut Option<[u8; 12]>, generation: u32) -> io::Result<()> {
-        let mut buf = [0; 4096];
+        let mut buf;
         let packet;
         let mut input = match &mut self.link {
-            Link::Serial(file) => match file.read(&mut buf) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                result => &buf[..result?],
-            },
+            Link::Serial(file) => {
+                buf = [0; 4096];
+                match file.read(&mut buf) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    result => &buf[..result?],
+                }
+            }
             Link::Usb(worker) => match worker.read()? {
                 Event::Ready => return self.begin(Request::Hello),
                 Event::Sent => {

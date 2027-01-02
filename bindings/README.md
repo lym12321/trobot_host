@@ -1,92 +1,92 @@
-# Linux SDK 绑定
+# Linux SDK
 
-在 Linux 上[安装 SDK 并启动 trobotd](../README.md#快速开始)。用 `trobot channels --schema` 查看板端发送通道（TX）、接收通道（RX）和字段名。
+[安装并启动 trobotd](../README.md#快速开始) 后，用 `trobot channels --schema` 查看通道和字段。下例使用[模拟底盘](../docs/host.md#ros-2-模拟底盘)的轮速 `drive` 和速度指令 `cmd`。
 
 ## Python
 
-下例使用[模拟底盘](../docs/host.md#ros-2-模拟底盘)的 `drive` 和 `cmd` 通道。使用实板时，按板端应用替换通道名和字段名。
-
 ```python
 import trobot
 
 with trobot.Board() as board:
-    state = board.recv("drive")
-    print(state.speed)
+    state = board.recv("drive", timeout=0.1)
+    if state is not None:
+        print(state.speed)
     board.send("cmd", vx=0, vy=0, rotate=0)
 ```
 
-`Board()` 自动打开唯一在线的板。用 `trobot.devices()` 查看名称、UID、在线状态和连接方式。多板时用 `trobot.Board("chassis")` 指定名称，同名时用 `trobot.Board(uid="0034002E3438511535313039")` 指定 UID。打开后用 `board.channels()` 列出通道、方向和字节数，用 `board.stats()` 查看统计。
+`Board()` 选择唯一在线的板。多板时用 `trobot.devices()` 查看设备，按名称 `Board("chassis")` 或 UID `Board(uid="0034002E3438511535313039")` 打开。
 
-`board.recv(name)` 临时订阅并等待一帧。`board.recv(name, timeout=0.1)` 的超时只计算订阅成功后等待样本的时间。`board.send(name, **fields)` 申请写权限，等待指令离开设备队列再释放，适合发完即退出的脚本。需要确认执行结果时查看板端反馈。
+用 `board.channels()` 查通道，`board.stats()` 查统计。`board.schema("drive")` 返回 `{"sample_us": "u32", "speed": "f32[4]"}`。收发通道同名时指定 `direction="tx"` 或 `direction="rx"`。通道没有字段表时返回 `{}`。
 
-### 等待反馈和排查断线
+第一次 `recv("drive")` 建立订阅，后续调用取最新的未读帧。超时返回 `None`，订阅继续生效。`timeout` 以秒计，从订阅建立后开始等数据。省略时一直等，传 0 立即检查。`board.unsubscribe("drive")` 关闭这个 Board 对 `drive` 的所有 TX 订阅。
 
-`timeout` 以秒为单位。下例等待轮速 100 毫秒，超时后查看连接状态。
-
-```python
-import trobot
-
-with trobot.Board() as board:
-    drive = board.receiver("drive", mode=trobot.LATEST)
-    frame = drive.recv(timeout=0.1)
-    if frame is None:
-        print(board.status)
-    else:
-        print(frame.speed)
-```
-
-`board.status` 读取本地连接状态。在线时也可能暂时没有新样本。
-
-| 状态 | 含义 | 查询或申请通道时的错误 |
-| --- | --- | --- |
-| `online` | 已连接目标板 | |
-| `offline` | `trobotd` 可达，目标板离线 | `trobot.OFFLINE`（5） |
-| `disconnected` | 无法连接 `trobotd` | `trobot.DISCONNECTED`（-3） |
-
-首次打开时服务未启动，`Board()` 会直接抛出 `trobot.Error`，可用 `systemctl --user status trobotd` 查看服务状态。服务中断时，已打开的 `Board` 会自动重连。
+`board.send()` 适合发完就退出的脚本。它等指令离开 `trobotd` 的设备队列再释放临时写权限。
 
 ### 持续收发
-
-持续读取模拟底盘时，复用同一个读者。`receiver("drive")` 从板端目录取得长度，按字段表解码轮速。`sender` 持有写权限，`observe` 观察已入队的指令。`Board` 退出时自动关闭这些按字段绑定的通道。
 
 ```python
 import trobot
 
 with trobot.Board("chassis") as board:
-    drive = board.receiver("drive")
-    cmd = board.sender("cmd")
+    drive = board.subscribe("drive", depth=8)
+    cmd = board.publisher("cmd")
     observed = board.observe("cmd")
 
     for vx in (1.0, 0.5, 0.0):
-        state = drive.recv()
-        print(state.sample_us, state.speed)
-        cmd.send(vx=vx, vy=0.0, rotate=-0.5)
+        print(drive.recv().speed)
+        cmd.publish(vx=vx, vy=0.0, rotate=-0.5)
         print(observed.recv().vx)
 ```
 
-`board.receiver("drive")` 等同于 `board.receiver(trobot.TX, "drive")` 或 `board.subscribe("drive")`。默认按队列读取。只取最新一帧可用 `board.receiver("drive", mode=trobot.LATEST)` 或 `board.subscribe("drive", latest=True)`。观察指令也可以写成 `board.receiver(trobot.RX, "cmd")`。
+- `subscribe()` 接收板端数据，`observe()` 查看已入队的指令。每个订阅独立保留最近 `depth` 帧，默认 1，满时丢最旧的一帧。按到达顺序读取，也可以用 `for state in drive`。
+- `drive.sample()` 返回 `data`、会话编号 `generation`、主机单调时钟时间戳 `host_mono_ns` 和累计丢帧数 `skipped`。和 `drive.recv()` 一样支持 `timeout`。
+- `publisher()` 持有写权限，`publish()` 返回入队请求号。每个 RX 通道由一个连接独占，其他连接申请时收到 `trobot.BUSY`。板端是否执行，以板端反馈为准。
+- 用 `drive.close()` 单独退订。退出 `with` 时 Board 释放全部句柄。最后一个发布者关闭时会撤销仍在设备队列里的指令。
 
-`drive.recv()` 返回业务数据，数组字段为元组。`drive.sample()` 额外提供 `generation`、`host_mono_ns` 和 `skipped`，业务数据在 `sample.data` 中。两者默认等待新样本，支持 `timeout`。用 `wait=False` 或 `timeout=0` 立即检查，暂无样本时返回 `None`。[ROS 2 示例](../examples/ros2/bridge.py)
+### 回调
 
-SDK 按会话缓存板端字段表。重连后，读者用新表解析首帧及后续样本。按名称发送时需给出全部字段，顺序任意。数组按长度传入序列，整数须在类型范围内，浮点数须为有限值。
+```python
+import trobot
 
-### 手动指定布局
+with trobot.Board() as board:
+    board.subscribe("drive", lambda state: print(state.speed))
+    board.on_disconnect(lambda: print(board.status))
+    board.on_connect(lambda: print("连接已恢复"))
+    board.on_write_failed(lambda request: print("发送失败", request))
+    board.spin()
+```
 
-板端省略整张字段表时，`recv()` 返回 `bytes`。字段表不完整时可以读出列出的字段。以上两种情况都可以用 `board.send("cmd", payload)` 传入完整载荷。已知布局时，显式传入小端 `struct.Struct` 按元组收发，或传入字节数按原始字节收发。显式绑定的通道独立关闭。
+回调在调用 `spin()` 的线程依次执行。每个 Board 由一个线程分发，调用 `board.close()` 可退出。已有主循环时用 `board.spin_once(timeout=0.1)` 处理一条通知，超时返回 `False`。未注册写失败回调时，分发到写失败通知会抛出 `RuntimeError`。直接读取事件可用 `board.poll_event()`。[ROS 2 示例](../examples/ros2/bridge.py)
+
+### 字段和原始字节
+
+SDK 默认按板端字段表解码，数组返回元组。按字段名发送时要给出全部字段。板端省略字段表时读取结果为 `bytes`，只描述部分字段时可读出这些字段。两种情况下都可以用 `board.send("cmd", payload)` 发送完整字节串。
+
+`subscribe()`、`observe()` 和 `publisher()` 可用 `size` 指定原始字节数或小端 `struct.Struct`。
 
 ```python
 import struct
 import trobot
 
-with trobot.Board("chassis") as board:
-    with board.receiver(trobot.TX, "drive", struct.Struct("<I4f")) as drive:
-        print(drive.recv())
-    board.send("cmd", struct.pack("<3f", 1.0, 0.0, -0.5))
+with trobot.Board() as board:
+    drive = board.subscribe("drive", size=struct.Struct("<I4f"))
+    print(drive.recv())
+    board.send("cmd", struct.pack("<3f", 0.0, 0.0, 0.0))
 ```
+
+### 断线和恢复
+
+应用和驱动一起启动时，用 `trobot.Board("chassis", timeout=5)` 等待服务和板子就绪。默认只尝试一次，`timeout=None` 持续等待。匹配到多块在线板时立即报错。首次连接失败或等待超时会抛出 `trobot.Error`，通过 `error.code` 查看原因。
+
+`board.status` 返回 `online`、`offline`（板子离线）或 `disconnected`（无法连接 `trobotd`）。
+
+成功打开后，SDK 按 UID 重连，清空旧样本，恢复名称、方向和长度一致的订阅，重新读取字段表。阻塞读继续等待。通道消失或长度改变时，读取会报 `trobot.INVALIDATED` 并关闭旧订阅。下次 `board.recv()` 重新查找通道，显式订阅则需重新创建。
+
+恢复后可继续用原来的发布者。收到新反馈后再调用 `publish()`，这时才重新申请写权限。旧指令不会重发。
 
 ## C++20
 
-在小端主机上，可以直接绑定由定宽整数、`float`、`double` 和定长数值数组组成的无填充聚合结构体。SDK 在绑定和读通道重连时核对板端字段表的长度、标量类型和偏移。同类型字段的顺序由双方约定。将下例保存为 `drive.cc`。
+在小端主机上，可以直接绑定由定宽整数、`float`、`double` 和定长数值数组组成的无填充聚合结构体。SDK 在绑定和重连时核对板端字段表的长度、标量类型和偏移。同类型字段的顺序由双方约定。将下例保存为 `drive.cc`。
 
 ```cpp
 #include "trobot.hpp"
@@ -103,10 +103,10 @@ struct cmd_t {
 
 int main() {
     trobot::board board;
-    auto drive = board.receiver<drive_t>("drive", TROBOT_LATEST);
-    auto cmd = board.sender<cmd_t>("cmd");
-    auto observed = board.observer<cmd_t>("cmd");
-    cmd.send({1.0f, 0.0f, -0.5f});
+    auto drive = board.subscribe<drive_t>("drive");
+    auto cmd = board.publisher<cmd_t>("cmd");
+    auto observed = board.observe<cmd_t>("cmd");
+    cmd.publish({1.0f, 0.0f, -0.5f});
     std::cout << "vx=" << observed.recv().vx << '\n';
     for (int i = 0; i < 3; ++i) {
         auto frame = drive.sample();
@@ -136,16 +136,10 @@ struct trobot::wire<cmd_t> : trobot::fields<cmd_t, &cmd_t::vx, &cmd_t::vy, &cmd_
 
 用 `drive.try_sample_for(std::chrono::milliseconds{100})` 等待新样本，超时返回 `std::nullopt`。`board.status()` 返回 `trobot::connection` 的 `online`、`offline` 或 `disconnected`。
 
-## 原始字节和句柄
+C++ 也支持回调。用 `auto id = board.subscribe<drive_t>("drive", on_drive)` 注册，调用 `board.spin()` 分发，`board.unsubscribe(id)` 退订。同步订阅用 `drive.close()` 关闭。句柄析构时自动释放。
 
-[C 接口](trobot.h) 返回状态码。读写时传入与绑定长度相同的缓冲区，尺寸错误返回 `TROBOT_SIZE`，读队列保留原样本。C++ 通过 `board.receiver(TROBOT_TX, "drive", 20)`、`board.sender("cmd", 12)` 绑定原始字节，读写用 `std::span` 借用缓冲区。析构时释放句柄，主动 `close()` 可检查释放结果。C++ 和 Python 的 `trobot::error`、`trobot.Error` 都通过 `code` 提供 C 状态码。
+## C 接口和原始字节
 
-持续写入时，`sender.send` 返回 `trobotd` 的入队请求号。每个 RX 通道由一个连接独占写入，同一连接的多个 Writer 共享权限。关闭最后一个 Writer 会撤销尚未提交的指令，已进入物理链路的帧会继续发送。需要确认送达时，由应用检查板端反馈。
+[C 接口](trobot.h) 返回状态码。读写缓冲区长度须与通道一致，尺寸错误返回 `TROBOT_SIZE`，原样本保留。C++ 用 `board.subscribe("drive", 20)` 和 `board.publisher("cmd", 12)` 绑定原始字节，读写用 `std::span`。异常 `trobot::error` 的 `code` 对应 C 状态码。
 
-每个进程分别打开设备，每个句柄须串行使用。Python 在 `fork` 后读写继承的句柄会抛出 `ValueError`。用 `with` 或显式 `close()` 等待释放确认。
-
-默认按队列读取，`LATEST` 只保留最新值。`skipped` 统计该读者本地丢弃或覆盖的样本数，含离线时清空的未读样本。`host_mono_ns` 取自主机 `CLOCK_MONOTONIC`，TX 记收齐时间，RX 记入队时间。
-
-设备掉线或 `trobotd` 重启后，继续使用原来的 `Board` 和读者。SDK 按首次打开的 UID 重连，自动续订名称、方向、长度一致的通道。阻塞读等待新样本，Python 的 `recv(wait=False)` 暂时返回 `None`。通道消失或长度改变时，原读者失效。
-
-离线时原 Writer 失效。收到新反馈后用 `board.sender("cmd")` 重新申请写权限，只发送新指令。长时间运行时，定期调用 `board.poll_event()` 直到为空。SDK 最多保留 256 条未读事件。写失败用 `generation` 和 `request` 定位。
+每个进程分别打开设备，每个句柄串行操作。Python 在 `fork` 后读写继承的句柄会抛出 `ValueError`。长期运行的程序用 `spin()` 或 `poll_event()` 处理连接和写失败通知，SDK 最多保留 256 条未读事件。

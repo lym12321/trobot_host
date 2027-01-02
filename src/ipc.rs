@@ -9,6 +9,7 @@ pub const NOT_FOUND: u16 = 2;
 pub const AMBIGUOUS: u16 = 3;
 pub const BUSY: u16 = 4;
 pub const OFFLINE: u16 = 5;
+pub const STALE: u16 = 7;
 pub const NO_SCHEMA: u16 = 8;
 pub const IO: u16 = 10;
 
