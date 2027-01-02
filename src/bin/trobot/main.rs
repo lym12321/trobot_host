@@ -51,8 +51,8 @@ Commands:
   channels [BOARD] [--schema]
   recv [--board BOARD] [--count N]      print one message per line in hex
   send [--board BOARD] HEX              send one message, e.g. 0100ff
-  recv [BOARD/]CHANNEL [--raw] [--count N]   read board output (alias: echo)
-  send [BOARD/]CHANNEL (FIELD=VALUE ... | --raw HEX)   write board input (RX)
+  recv [BOARD/]CHANNEL [--raw] [--count N]   print board output (alias: echo)
+  send [BOARD/]CHANNEL (FIELD=VALUE ... | --raw HEX)   send board input (RX)
   bench [--seconds N]                   direct, both directions (default 5 s each)
   bench [BOARD/]CHANNEL [--seconds N]   receive throughput (default 5 s)
   bench --upload [--seconds N]          direct, host to board only
@@ -87,15 +87,14 @@ fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>> {
         ["stats"] => Ok(Command::Stats(None)),
         ["stats", board] => Ok(Command::Stats(Some(board))),
         ["recv", "--board", board, options @ ..] => recv_bytes(Some(board), options),
-        ["read", board, options @ ..] if !board.starts_with('-') => recv_bytes(Some(board), options),
-        ["recv" | "read", options @ ..] if options.first().is_none_or(|s| s.starts_with('-')) => {
+        ["recv", options @ ..] if options.first().is_none_or(|s| s.starts_with('-')) => {
             recv_bytes(None, options)
         }
-        ["send", "--board", board, hex] | ["write", board, hex] => {
+        ["send", "--board", board, hex] => {
             Ok(Command::Write { board: Some(board), data: send::hex(hex)? })
         }
         ["send", "--board", ..] => Err("expected send --board BOARD HEX".into()),
-        ["send" | "write", hex] => Ok(Command::Write { board: None, data: send::hex(hex)? }),
+        ["send", hex] => Ok(Command::Write { board: None, data: send::hex(hex)? }),
         ["bench"] | ["bench", "--seconds", ..] => {
             Ok(Command::Bandwidth { duration: bench_duration(&args[1..])?, upload_only: false })
         }
@@ -385,9 +384,11 @@ fn run() -> Result<()> {
         ["--usb", rest @ ..] => direct("--usb", rest),
         ["--serial", path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
         #[cfg(windows)]
-        ["list" | "channels" | "stats" | "recv" | "echo" | "send" | "bench" | "observe" | "read" | "write", ..] => direct("--usb", &args),
+        [path, rest @ ..] if path.starts_with(r"\\.\") || path.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("COM")) => {
+            direct(path, rest)
+        }
         #[cfg(windows)]
-        [path, rest @ ..] if !path.starts_with('-') => direct(path, rest),
+        [cmd, ..] if !cmd.starts_with('-') => direct("--usb", &args),
         #[cfg(target_os = "linux")]
         [path, rest @ ..] if path.starts_with('/') => direct(path, rest),
         #[cfg(target_os = "linux")]
@@ -416,4 +417,15 @@ fn raw_messages_and_channels_have_distinct_targets() {
                      Ok(Command::Read { board: Some("drive"), count: Some(2) })));
     assert!(parse(&["send", "--board", "drive"]).is_err());
     assert!(parse(&["recv", "--count", "0"]).is_err());
+}
+
+#[test]
+fn echo_watches_a_channel_and_raw_io_uses_send_recv() {
+    assert!(matches!(parse(&["echo", "chassis/drive", "--raw", "--count", "2"]),
+                     Ok(Command::Watch { board: Some("chassis"), name: "drive", dir: Direction::Tx,
+                                         raw: true, count: Some(2) })));
+    assert!(parse(&["read"]).is_err());
+    assert!(parse(&["read", "chassis"]).is_err());
+    assert!(parse(&["write", "0100ff"]).is_err());
+    assert!(parse(&["write", "chassis", "0100ff"]).is_err());
 }
